@@ -36,6 +36,9 @@ class RunContext:
     # None reserves an in-flight or successful write. Failed writes retain their result.
     writes: dict[str, str | None] = field(default_factory=dict)
     tool_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    # Cache search candidates, not the rendered prompt (its budget may change).
+    memory_cache: dict[tuple[object, str], tuple[Any, ...]] = field(default_factory=dict, repr=False)
+    memory_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def check(self) -> None:
         check_cancelled(self.cancel)

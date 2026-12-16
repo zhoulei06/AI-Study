@@ -1,4 +1,6 @@
 """History round-trips against the configured demo PostgreSQL (no model calls)."""
+import asyncio
+import json
 import unittest
 import uuid
 import threading
@@ -113,6 +115,124 @@ class HistoryIntegrationTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 200)
         self.assertIn("DELETE", response.headers["access-control-allow-methods"])
+
+    def test_batch_timer_flushes_during_model_pause_and_replay_matches_live(self):
+        tid = self.client.post("/agent/conversations").json()["id"]
+        app.state.agent.mcp = None
+        app.state.agent.limits = AgentLimits()
+        app.state.agent.model = "test"
+        saved = threading.Event()
+        original = self.history.record
+        batches = []
+
+        def record(owner, thread_id, events, **kwargs):
+            sequences = original(owner, thread_id, events, **kwargs)
+            batches.append(len(events))
+            if any(event.get("delta") == "前缀" for event in events):
+                saved.set()
+            return sequences
+
+        def run_messages(messages, *, on_event, **kwargs):
+            on_event("text_start", {"id": "answer"})
+            on_event("text_delta", {"id": "answer", "delta": "前缀"})
+            if not saved.wait(3):
+                raise AssertionError("single delta remained buffered during model pause")
+            for i in range(70):
+                on_event("text_delta", {"id": "answer", "delta": str(i)})
+            on_event("text_end", {"id": "answer"})
+            return SimpleNamespace(approval=None)
+
+        app.state.agent.run_messages = run_messages
+        with patch.object(self.history, "record", side_effect=record):
+            response = self.client.post("/agent", json=dict(
+                threadId=tid, runId="batch", state={}, tools=[], context=[], forwardedProps={},
+                messages=[dict(id="u", role="user", content="test")],
+            ))
+        live = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        ids = [line[4:] for line in response.text.splitlines() if line.startswith("id: ")]
+        self.assertTrue(saved.is_set())
+        self.assertEqual(live[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(ids, [f"batch:{i}" for i in range(1, 76)])
+        self.assertLess(len(batches), 20)
+        rows = self.history.events(self.owner, tid, "batch", 0)
+        self.assertEqual([row["event"] for row in rows], live)
+        detail = self.history.get(self.owner, tid)
+        self.assertEqual(detail["eventSeq"], len(live))
+        self.assertEqual(detail["entries"][-1]["text"], "前缀" + "".join(map(str, range(70))))
+        replay = self.client.get(f"/agent/conversations/{tid}/runs/batch/events?after=2",
+                                 headers={"Last-Event-ID": "batch:13"})
+        self.assertEqual([json.loads(line[6:]) for line in replay.text.splitlines() if line.startswith("data: ")],
+                         live[13:])
+
+    def test_snapshot_cursor_follows_running_generation_and_drains_multiple_tail_pages(self):
+        tid = self.client.post("/agent/conversations").json()["id"]
+        self.history.begin_run(self.owner, tid, "r", resume_of=None, users=[])
+        self.history.record(self.owner, tid, [
+            dict(type="TEXT_MESSAGE_START", messageId="a"),
+            dict(type="TEXT_MESSAGE_CONTENT", messageId="a", delta="published"),
+        ], generation_id="r")
+        cursor = self.history.get(self.owner, tid)["eventSeq"]
+        original = self.history.is_running
+
+        def finish_between_reads(owner, thread_id, run_id):
+            tail = [dict(type="TEXT_MESSAGE_CONTENT", messageId="a", delta="x") for _ in range(505)]
+            tail.append(dict(type="RUN_FINISHED", threadId=tid, runId=run_id))
+            self.history.record(owner, thread_id, tail, generation_id=run_id)
+            return original(owner, thread_id, run_id)
+
+        with patch.object(self.history, "is_running", side_effect=finish_between_reads):
+            result = self.client.get(f"/agent/conversations/{tid}/runs/r/events?after={cursor}")
+        ids = [line[4:] for line in result.text.splitlines() if line.startswith("id: ")]
+        self.assertEqual(ids, [f"r:{i}" for i in range(3, 509)])
+        self.assertNotIn("published", result.text)
+        self.assertIn("RUN_FINISHED", result.text)
+
+    def test_closing_response_does_not_stop_worker_or_its_batch_timer(self):
+        tid = self.client.post("/agent/conversations").json()["id"]
+        app.state.agent.mcp = None
+        app.state.agent.limits = AgentLimits()
+        app.state.agent.model = "test"
+        disconnected, finish = threading.Event(), threading.Event()
+
+        def answer(*args, on_event, **kwargs):
+            if not disconnected.wait(5):
+                raise AssertionError("stream never opened")
+            on_event("text_start", {"id": "a"})
+            on_event("text_delta", {"id": "a", "delta": "后台回答"})
+            if not finish.wait(5):
+                raise AssertionError("response was not replayed")
+            on_event("text_end", {"id": "a"})
+            return SimpleNamespace(approval=None)
+
+        app.state.agent.run_messages = answer
+        request = SimpleNamespace(app=app, headers={}, state=SimpleNamespace(request_id="request"))
+        payload = RunAgentInput(thread_id=tid, run_id="offline", state={}, tools=[], context=[],
+                                forwarded_props={}, messages=[dict(id="u", role="user", content="test")])
+
+        async def disconnect():
+            response = await server_module.agent_endpoint(payload, request)
+            try:
+                first = await anext(response.body_iterator)
+                self.assertIn("id: offline:1", first)
+                await response.body_iterator.aclose()
+                disconnected.set()
+                for _ in range(60):
+                    rows = await asyncio.to_thread(self.history.events, self.owner, tid, "offline", 1)
+                    if len(rows) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual([row["seq"] for row in rows], [2, 3])
+                self.assertEqual(rows[-1]["event"]["delta"], "后台回答")
+            finally:
+                disconnected.set()
+                finish.set()
+                await asyncio.gather(*app.state.workers)
+
+        asyncio.run(disconnect())
+        replay = self.client.get(f"/agent/conversations/{tid}/runs/offline/events?after=1")
+        self.assertEqual(replay.text.count("后台回答"), 1)
+        self.assertIn("RUN_FINISHED", replay.text)
+        self.assertEqual(self.history.get(self.owner, tid)["status"], "completed")
 
     def test_continuation_history_appends_and_ignores_old_generation(self):
         tid = self.client.post("/agent/conversations").json()["id"]

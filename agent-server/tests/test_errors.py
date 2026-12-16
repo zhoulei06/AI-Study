@@ -288,9 +288,39 @@ class ErrorApiTests(unittest.TestCase):
             "metadata"
         ]["error"]
         self.assertEqual(error["code"], "PERSISTENCE_FAILED")
+        self.assertNotIn("id: structured-run:0", response.text)
         self.assertNotIn(SECRET, response.text)
         self.assertTrue(app.state.lock.acquire(blocking=False))
         app.state.lock.release()
+
+    def test_lost_batch_acknowledgement_does_not_duplicate_text_or_leave_running(self):
+        body = self.run_body()
+        original = self.history.record
+
+        def lose_ack(*args, **kwargs):
+            sequences = original(*args, **kwargs)
+            if any(row["type"] == "TEXT_MESSAGE_CONTENT" for row in args[2]):
+                raise ConnectionError("lost commit acknowledgement")
+            return sequences
+
+        def answer(*args, on_event, **kwargs):
+            on_event("text_start", {"id": "a"})
+            on_event("text_delta", {"id": "a", "delta": "once"})
+            on_event("text_end", {"id": "a"})
+            return SimpleNamespace(approval=None)
+
+        app.state.agent.run_messages = answer
+        with patch.object(self.history, "record", side_effect=lose_ack):
+            response = self.client.post("/agent", json=body)
+        self.assertNotIn("TEXT_MESSAGE_CONTENT", response.text)
+        self.assertIn("PERSISTENCE_FAILED", response.text)
+        detail = self.history.get(self.owner, body["threadId"])
+        self.assertEqual(detail["status"], "failed")
+        self.assertEqual(detail["entries"][-1]["text"], "once")
+        rows = self.history.events(self.owner, body["threadId"], body["runId"], 0)
+        self.assertEqual([row["seq"] for row in rows], [1, 2, 3, 4, 5])
+        self.assertEqual(rows[-1]["event"]["type"], "RUN_ERROR")
+        self.assertEqual(sum(row["event"]["type"] == "TEXT_MESSAGE_CONTENT" for row in rows), 1)
 
     def test_expired_memory_attempt_limit_has_structured_error(self):
         self.jobs.enqueue(self.owner, "expired", "问题", "回答")

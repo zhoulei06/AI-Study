@@ -29,6 +29,7 @@ export type ConversationDetail = {
   messages: HttpAgent["messages"];
   status: string;
   runId?: string;
+  eventSeq?: number;
   cancelRequested?: boolean;
   confirm: PendingConfirm | null;
   mcpConfirm?: McpConfirm | null;

@@ -14,6 +14,7 @@ import logging
 import os
 import sys
 import threading
+import time
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -214,8 +215,8 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
     lock: threading.Lock = request.app.state.lock
     history: ConversationHistory = request.app.state.history
     owner = _owner(request)
-    history.create(owner, run_input.thread_id)
-    if history.get(owner, run_input.thread_id) is None:
+    await asyncio.to_thread(history.create, owner, run_input.thread_id)
+    if await asyncio.to_thread(history.get, owner, run_input.thread_id) is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     try:
         _to_agent_messages(run_input)
@@ -245,7 +246,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     active, run_context = claim.active, claim.persisted
     channel = EventChannel()
-    recorder = HistoryRecorder(history, owner, run_input.thread_id, run_input.run_id, flush_each=True)
+    recorder = HistoryRecorder(history, owner, run_input.thread_id, run_input.run_id, channel.publish)
 
     partial_output = False
 
@@ -256,9 +257,23 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
         if event is not None:
             with registry.lock:
                 recorder.emit(event)
-        channel.publish(event, recorder.last_sequence)
 
     observe, on_elicit, protocol_event = build_event_handlers(emit)
+
+    def report_persistence_failure() -> None:
+        # An acknowledgement might have been lost after commit. Never resend
+        # the original batch or overwrite a terminal generation.
+        failure = error_event(make_error(ErrorCode.PERSISTENCE_FAILED, source="history",
+            request_id=request.state.request_id, run_id=run_input.run_id,
+            thread_id=run_input.thread_id, partial=partial_output))
+        try:
+            sequences = history.record(owner, run_input.thread_id,
+                [failure.model_dump(mode="json", by_alias=True, exclude_none=True)],
+                generation_id=run_input.run_id)
+        except Exception:
+            logger.error("Cannot persist terminal failure run_id=%s", run_input.run_id)
+            sequences = []
+        channel.publish(failure, sequences[0] if sequences else 0)
 
     def work() -> None:
         try:
@@ -309,36 +324,48 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                     )
                 )
         except RunCancelled:
-            emit(RunFinishedEvent(
-                thread_id=run_input.thread_id, run_id=run_input.run_id,
-                outcome=RunFinishedInterruptOutcome(type="interrupt", interrupts=[
-                    Interrupt(id=run_input.run_id, reason="user_cancelled", message="已取消，可从检查点继续")
-                ]),
-            ))
+            if not recorder.failed:
+                emit(RunFinishedEvent(
+                    thread_id=run_input.thread_id, run_id=run_input.run_id,
+                    outcome=RunFinishedInterruptOutcome(type="interrupt", interrupts=[
+                        Interrupt(id=run_input.run_id, reason="user_cancelled", message="已取消，可从检查点继续")
+                    ]),
+                ))
         except Exception as exc:
             error = normalize_error(exc, source="runtime", request_id=request.state.request_id,
                                     run_id=run_input.run_id, thread_id=run_input.thread_id, partial=partial_output)
             logger.error("Run failed request_id=%s run_id=%s code=%s type=%s", error.request_id,
                          run_input.run_id, error.code.value, type(exc).__name__)
-            try:
+            if not recorder.failed:
                 emit(error_event(error))
-            except Exception:
-                # If persistence itself failed, terminate the subscription too;
-                # never leave the caller waiting on a lost worker.
-                channel.publish(error_event(make_error(ErrorCode.PERSISTENCE_FAILED, source="history",
-                    request_id=request.state.request_id, run_id=run_input.run_id, thread_id=run_input.thread_id)))
-                logger.error("Run %s could not persist failure (%s)", run_input.run_id, type(exc).__name__)
         finally:
             try:
-                recorder.flush()
+                try:
+                    recorder.flush()
+                finally:
+                    if recorder.failed:
+                        report_persistence_failure()
             finally:
                 try:
                     service.release(claim, agent)
                 finally:
                     channel.publish(None)
 
+    async def run_worker():
+        # A lone delta must be committed even if the model pauses. This timer
+        # belongs to the worker, so it survives a disconnected HTTP response.
+        task = asyncio.create_task(asyncio.to_thread(work))
+        while not task.done():
+            await asyncio.wait({task}, timeout=recorder.FLUSH_SECONDS)
+            if recorder.dirty.is_set():
+                try:
+                    await asyncio.to_thread(recorder.flush)
+                except Exception:
+                    active.cancel.set()
+                    logger.error("History flush failed run_id=%s", run_input.run_id)
+        await task
 
-    worker = asyncio.create_task(asyncio.to_thread(work))
+    worker = asyncio.create_task(run_worker())
     # Keep a strong reference until completion even if SSE disconnects.
     request.app.state.workers.add(worker)
     def worker_finished(task):
@@ -361,11 +388,13 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                     yield encoder.encode(error_event(make_error(ErrorCode.STREAM_INTERRUPTED, source="transport",
                         request_id=request.state.request_id, run_id=run_input.run_id, thread_id=run_input.thread_id, partial=True)))
                     break
-                yield f"id: {run_input.run_id}:{sequence}\n" + encoder.encode(event)
+                prefix = f"id: {run_input.run_id}:{sequence}\n" if sequence else ""
+                yield prefix + encoder.encode(event)
         finally:
             channel.close()
 
-    return StreamingResponse(event_stream(), media_type=encoder.get_content_type())
+    return StreamingResponse(event_stream(), media_type=encoder.get_content_type(),
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/agent/conversations/{thread_id}/runs/{run_id}/events")
@@ -392,23 +421,28 @@ async def replay_events(thread_id: str, run_id: str, request: Request, after: in
 
     async def stream():
         cursor = after
+        last_sent = time.monotonic()
+        finished = False
         while not await request.is_disconnected():
             rows = await asyncio.to_thread(history.events, owner, thread_id, run_id, cursor)
             for row in rows:
                 cursor = row["seq"]
                 yield f"id: {run_id}:{cursor}\ndata: {json.dumps(row['event'], ensure_ascii=False)}\n\n"
             if rows:
+                last_sent = time.monotonic()
                 continue
-            current = await asyncio.to_thread(history.get, owner, thread_id)
-            if current is None or current.get("runId") != run_id or current["status"] != "running":
-                # Recheck after observing terminal state to close the read race.
-                tail = await asyncio.to_thread(history.events, owner, thread_id, run_id, cursor)
-                for row in tail:
-                    cursor = row["seq"]
-                    yield f"id: {run_id}:{cursor}\ndata: {json.dumps(row['event'], ensure_ascii=False)}\n\n"
+            if finished:
                 return
+            if not await asyncio.to_thread(history.is_running, owner, thread_id, run_id):
+                # Drain all tail pages after observing terminal state, closing the read race.
+                finished = True
+                continue
+            if time.monotonic() - last_sent >= 15:
+                yield ": keepalive\n\n"
+                last_sent = time.monotonic()
             await asyncio.sleep(0.25)
-    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 def _owner(request: Request) -> str:

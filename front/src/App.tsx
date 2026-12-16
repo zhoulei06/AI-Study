@@ -14,31 +14,6 @@ export function App() {
     if (history.activeConversation) chat.restoreConversation(history.activeConversation);
   }, [history.activeConversation, chat.restoreConversation]);
 
-  useEffect(() => {
-    if (!chat.remoteRunning || !history.activeId || chat.busy || history.loading) return;
-    let disposed = false;
-    const timer = window.setInterval(async () => {
-      try {
-        const detail = await history.refreshDetail(history.activeId!);
-        if (disposed) return;
-        history.activate(detail);
-        if (detail.status !== "running") await history.refreshList();
-      } catch (cause) {
-        if (!disposed) chat.setError(cause instanceof Error ? cause.message : "历史刷新失败");
-      }
-    }, 2000);
-    return () => { disposed = true; window.clearInterval(timer); };
-  }, [
-    chat.busy,
-    chat.remoteRunning,
-    chat.setError,
-    history.activeId,
-    history.activate,
-    history.loading,
-    history.refreshDetail,
-    history.refreshList,
-  ]);
-
   const send = (text: string) => void chat.send(text, history.activeId, history.loading);
   const error = history.error || chat.error;
 

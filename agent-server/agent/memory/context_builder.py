@@ -11,6 +11,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from .long_term import MemoryRepository
 from .short_term import SessionState
 from .types import MemoryRecord
+from ..runtime.context import current_run
 
 Log = Callable[[str], None]
 
@@ -38,12 +39,28 @@ class ContextBuilder:
         self.max_tokens = max_tokens
         self.min_similarity = min_similarity
 
+    def _search(self, query: str):
+        run = current_run()
+        if run is None:
+            return self.repository.search(query, limit=8)
+        # Each builder belongs to one user-bound repository. Serialize concurrent
+        # misses without holding any tool or cancellation locks.
+        key = (self, query)
+        with run.memory_lock:
+            run.check()
+            if key not in run.memory_cache:
+                results = tuple(self.repository.search(query, limit=8))
+                run.check()
+                run.memory_cache[key] = results
+            return run.memory_cache[key]
+
     def build(self, query: str, *, max_tokens: int | None = None) -> str:
         budget = self.max_tokens if max_tokens is None else max_tokens
-        if budget <= 0 or not query.strip():
+        query = query.strip()
+        if budget <= 0 or not query:
             return ""
         chosen: list[MemoryRecord] = []
-        for item in self.repository.search(query, limit=8):
+        for item in self._search(query):
             if item.similarity < self.min_similarity or not item.text:
                 continue
             cost = estimate_tokens(item.text) + 8

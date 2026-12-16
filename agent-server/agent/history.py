@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import threading
-import time
-from typing import Any
+from typing import Any, Callable
 
 from psycopg.types.json import Jsonb
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -247,20 +246,26 @@ class ConversationHistory:
             if row is None:
                 raise ValueError("会话不存在")
             doc = row["document"]
-            if generation_id is not None and doc.get("runId") != generation_id:
+            if generation_id is not None and (
+                doc.get("runId") != generation_id or doc["status"] != "running"
+            ):
                 return []
             sequences = []
             for user in users or []:
                 if not any(x["id"] == user["id"] for x in doc["messages"]):
                     doc["messages"].append(user)
                     doc["entries"].append(dict(kind="user", id=user["id"], text=user["content"]))
+            if generation_id is not None and events:
+                # The row lock serializes allocations. Insert the whole batch in
+                # one statement, preserving individual replay IDs and payloads.
+                base = doc.get("eventSeq", 0)
+                sequences = list(range(base + 1, base + len(events) + 1))
+                conn.execute("""INSERT INTO agent_run_events(owner,thread_id,run_id,seq,event)
+                    SELECT %s, %s, %s, %s::bigint + ordinal, item
+                    FROM jsonb_array_elements(%s::jsonb) WITH ORDINALITY AS batch(item, ordinal)""",
+                    (owner, thread_id, generation_id, base, Jsonb(events)))
+                doc["eventSeq"] = sequences[-1]
             for event in events:
-                if generation_id is not None:
-                    doc["eventSeq"] = doc.get("eventSeq", 0) + 1
-                    conn.execute("""INSERT INTO agent_run_events(owner,thread_id,run_id,seq,event)
-                        VALUES (%s,%s,%s,%s,%s)""",
-                        (owner, thread_id, generation_id, doc["eventSeq"], Jsonb(event)))
-                    sequences.append(doc["eventSeq"])
                 apply_event(doc, {**event, **({"generationId": generation_id} if generation_id is not None else {})})
             first = next((x for x in doc["entries"] if x["kind"] == "user"), None)
             title = first["text"].strip().replace("\n", " ")[:40] if first else row["title"]
@@ -273,29 +278,53 @@ class ConversationHistory:
                 WHERE owner=%s AND thread_id=%s AND run_id=%s AND seq>%s ORDER BY seq LIMIT %s""",
                 (owner, thread_id, run_id, after, min(max(limit, 1), 1000))).fetchall()
 
+    def is_running(self, owner: str, thread_id: str, run_id: str) -> bool:
+        with self.pool.connection() as conn:
+            return conn.execute("""SELECT 1 FROM chat_conversations
+                WHERE owner=%s AND thread_id=%s AND document->>'runId'=%s
+                AND document->>'status'='running'""", (owner, thread_id, run_id)).fetchone() is not None
+
 
 class HistoryRecorder:
-    def __init__(self, history: ConversationHistory, owner: str, thread_id: str, run_id: str | None = None,
-                 *, flush_each: bool = False) -> None:
+    """Only publish events with a durable sequence, in commit order."""
+
+    DELTAS = {"TEXT_MESSAGE_CONTENT", "REASONING_MESSAGE_CONTENT", "TOOL_CALL_ARGS"}
+    FLUSH_SECONDS = 0.075
+
+    def __init__(self, history: ConversationHistory, owner: str, thread_id: str, run_id: str,
+                 publish: Callable[[Any, int], None], *, batch_size: int = 32) -> None:
         self.history, self.owner, self.thread_id = history, owner, thread_id
         self.run_id = run_id
-        self.pending: list[dict[str, Any]] = []
+        self.publish = publish
+        self.pending: list[Any] = []
         self.lock = threading.RLock()
-        self.last_flush = time.monotonic()
-        self.flush_each = flush_each
-        self.last_sequence = 0
+        self.batch_size = batch_size
+        self.dirty = threading.Event()
+        self.failed = False
 
     def emit(self, event: Any) -> None:
         with self.lock:
-            self.pending.append(event.model_dump(mode="json", by_alias=True, exclude_none=True))
-            if self.flush_each or time.monotonic() - self.last_flush >= 0.5 or event.type in ("RUN_FINISHED", "RUN_ERROR", "ACTIVITY_SNAPSHOT"):
+            if self.failed:
+                raise RuntimeError("事件写入已中断")
+            self.pending.append(event)
+            self.dirty.set()
+            if len(self.pending) >= self.batch_size or event.type not in self.DELTAS:
                 self.flush()
 
     def flush(self) -> None:
         with self.lock:
-            if self.pending:
-                sequences = self.history.record(self.owner, self.thread_id, self.pending, generation_id=self.run_id)
-                if sequences:
-                    self.last_sequence = sequences[-1]
-                self.pending.clear()
-            self.last_flush = time.monotonic()
+            if not self.pending:
+                return
+            batch, self.pending = self.pending, []
+            self.dirty.clear()
+            try:
+                rows = [e.model_dump(mode="json", by_alias=True, exclude_none=True) for e in batch]
+                sequences = self.history.record(self.owner, self.thread_id, rows, generation_id=self.run_id)
+                if len(sequences) != len(batch):
+                    raise RuntimeError("运行已变化，批次未提交")
+            except Exception:
+                # A lost commit acknowledgement must never replay the batch.
+                self.failed = True
+                raise
+            for event, seq in zip(batch, sequences, strict=True):
+                self.publish(event, seq)

@@ -1,7 +1,8 @@
-import { HttpAgent, type AgentSubscriber } from "@ag-ui/client";
-import { useCallback, useRef, useState, type RefObject } from "react";
+import { HttpAgent, type AGUIEvent } from "@ag-ui/client";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { agentUrl, historyRequest } from "../lib/conversationApi";
 import { readError, formatError, errorMessage, checkedFetch } from "../lib/errors";
+import { runEvents, runFetch } from "../lib/runStream";
 import { readPlan } from "../lib/plans";
 import type { ChatEntry, ConversationDetail, McpConfirm, PendingConfirm } from "../types/chat";
 
@@ -19,13 +20,14 @@ type UseAgentChatOptions = {
 };
 
 export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions) {
-  const [agent, setAgent] = useState(() => new HttpAgent({ url: agentUrl, fetch: checkedFetch }));
+  const [agent, setAgent] = useState(() => new HttpAgent({ url: agentUrl, fetch: runFetch }));
   const [entries, setEntries] = useState<ChatEntry[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
   const [mcpConfirm, setMcpConfirm] = useState<McpConfirm | null>(null);
+  const [snapshotSeq, setSnapshotSeq] = useState(0);
   const [remoteRunning, setRemoteRunning] = useState(false);
   const [status, setStatus] = useState("idle");
   const [runId, setRunId] = useState<string | null>(null);
@@ -35,12 +37,13 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
   const activeGeneration = useRef<string | null>(null);
 
   const applyDetail = useCallback((detail: ConversationDetail) => {
-    const restored = new HttpAgent({ url: agentUrl, fetch: checkedFetch, threadId: detail.id, initialMessages: detail.messages });
+    const restored = new HttpAgent({ url: agentUrl, fetch: runFetch, threadId: detail.id, initialMessages: detail.messages });
     currentAgent.current = restored;
     setAgent(restored);
     setEntries(detail.entries);
     setConfirm(detail.confirm);
     setMcpConfirm(detail.mcpConfirm ?? null);
+    setSnapshotSeq(detail.eventSeq ?? 0);
     setRemoteRunning(detail.status === "running");
     setStatus(detail.status);
     setRunId(detail.runId ?? null);
@@ -54,113 +57,155 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
     setDraft("");
   }, [applyDetail]);
 
-  const listen = useCallback((generationId: string): AgentSubscriber => {
-    const subscriber: AgentSubscriber = {
-    onRunStartedEvent({ event }) {
-      setRunId(event.runId);
-      setStatus("running");
-    },
-    onTextMessageStartEvent({ event }) {
-      setEntries((prev) => prev.some((item) => item.id === event.messageId)
-        ? prev.map((item) => item.kind === "assistant" && item.id === event.messageId
-          ? { ...item, streaming: true, status: "generating", activeGenerationId: generationId } : item)
-        : [...prev, { kind: "assistant", id: event.messageId, text: "", streaming: true,
-          status: "generating", activeGenerationId: generationId }]);
-    },
-    onTextMessageEndEvent({ event }) {
-      setEntries((prev) => prev.map((item) => item.kind === "assistant" && item.id === event.messageId
-        ? { ...item, streaming: false } : item));
-    },
-    onTextMessageContentEvent({ event }) {
-      setEntries((prev) => prev.map((item) => item.kind === "assistant" && item.id === event.messageId
-        ? { ...item, text: item.text + event.delta } : item));
-    },
-    onStepStartedEvent({ event }) {
-      setEntries((prev) => [...prev, { kind: "step", id: crypto.randomUUID(), name: event.stepName, running: true }]);
-    },
-    onStepFinishedEvent({ event }) {
-      setEntries((prev) => {
-        const index = lastRunningStep(prev, event.stepName);
-        return index < 0 ? prev : prev.map((item, i) => i === index && item.kind === "step"
-          ? { ...item, running: false } : item);
-      });
-    },
-    onReasoningMessageContentEvent({ event }) {
-      if (!event.delta) return;
-      setEntries((prev) => {
-        const exists = prev.some((item) => item.kind === "reasoning" && item.id === event.messageId);
-        if (!exists) return [...prev, { kind: "reasoning", id: event.messageId, text: event.delta, streaming: true }];
-        return prev.map((item) => item.kind === "reasoning" && item.id === event.messageId
-          ? { ...item, text: item.text + event.delta } : item);
-      });
-    },
-    onReasoningMessageEndEvent({ event }) {
-      setEntries((prev) => prev.map((item) => item.kind === "reasoning" && item.id === event.messageId
-        ? { ...item, streaming: false } : item));
-    },
-    onToolCallStartEvent({ event }) {
-      setEntries((prev) => prev.some((item) => item.id === event.toolCallId)
-        ? prev.map((item) => item.kind === "tool" && item.id === event.toolCallId ? { ...item, args: "" } : item) :
-        [...prev, { kind: "tool", id: event.toolCallId, name: event.toolCallName, args: "", result: "" }]);
-    },
-    onToolCallArgsEvent({ event }) {
-      setEntries((prev) => prev.map((item) => item.kind === "tool" && item.id === event.toolCallId
-        ? { ...item, args: item.args + event.delta } : item));
-    },
-    onToolCallResultEvent({ event }) {
-      setEntries((prev) => prev.map((item) => item.kind === "tool" && item.id === event.toolCallId
-        ? { ...item, result: asText(event.content) } : item));
-    },
-    onActivitySnapshotEvent({ event }) {
-      if (event.activityType === "plan") {
-        const plan = readPlan(event.content);
-        if (plan) setEntries((prev) => prev.some((item) => item.id === event.messageId)
-          ? prev.map((item) => item.id === event.messageId ? { kind: "plan", id: event.messageId, plan } : item)
-          : [...prev, { kind: "plan", id: event.messageId, plan }]);
-        return;
+  // Live AG-UI delivery and replay from a persisted snapshot share the same UI updates.
+  const applyEvent = useCallback((event: AGUIEvent, generationId: string) => {
+    switch (event.type) {
+      case "RUN_STARTED": {
+        setRunId(event.runId);
+        setStatus("running");
+        break;
       }
-      if (event.activityType === "mcp-confirm") {
-        const record = event.content;
-        if (record && typeof record === "object" && "id" in record && "message" in record &&
-          typeof record.id === "string" && typeof record.message === "string") {
-          setMcpConfirm({ id: record.id, message: record.message });
-        }
-        return;
+      case "TEXT_MESSAGE_START": {
+        setEntries((prev) => prev.some((item) => item.id === event.messageId)
+          ? prev.map((item) => item.kind === "assistant" && item.id === event.messageId
+            ? { ...item, streaming: true, status: "generating", activeGenerationId: generationId } : item)
+          : [...prev, { kind: "assistant", id: event.messageId, text: "", streaming: true,
+            status: "generating", activeGenerationId: generationId }]);
+        break;
       }
-      if (event.activityType !== "card") return;
-      const card = asCard(event.content);
-      if (card) setEntries((prev) => [...prev, { kind: "card", id: event.messageId, ...card }]);
-    },
-    onRunFinishedEvent(params) {
-      if (params.outcome === "interrupt") {
-        const item = params.interrupts[0];
-        if (item?.toolCallId) {
-          const ids = item.metadata?.toolCallIds;
-          setConfirm({ interruptId: item.id, toolCallId: item.toolCallId,
-            toolCallIds: Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : undefined,
-            message: item.message ?? "需要确认这次调用" });
+      case "TEXT_MESSAGE_END": {
+        setEntries((prev) => prev.map((item) => item.kind === "assistant" && item.id === event.messageId
+          ? { ...item, streaming: false } : item));
+        break;
+      }
+      case "TEXT_MESSAGE_CONTENT": {
+        setEntries((prev) => prev.map((item) => item.kind === "assistant" && item.id === event.messageId
+          ? { ...item, text: item.text + event.delta } : item));
+        break;
+      }
+      case "STEP_STARTED": {
+        setEntries((prev) => [...prev, { kind: "step", id: crypto.randomUUID(), name: event.stepName, running: true }]);
+        break;
+      }
+      case "STEP_FINISHED": {
+        if (event.stepName === "MCP 询问确认") setMcpConfirm(null);
+        setEntries((prev) => {
+          const index = lastRunningStep(prev, event.stepName);
+          return index < 0 ? prev : prev.map((item, i) => i === index && item.kind === "step"
+            ? { ...item, running: false } : item);
+        });
+        break;
+      }
+      case "REASONING_MESSAGE_CONTENT": {
+        if (!event.delta) return;
+        setEntries((prev) => {
+          const exists = prev.some((item) => item.kind === "reasoning" && item.id === event.messageId);
+          if (!exists) return [...prev, { kind: "reasoning", id: event.messageId, text: event.delta, streaming: true }];
+          return prev.map((item) => item.kind === "reasoning" && item.id === event.messageId
+            ? { ...item, text: item.text + event.delta } : item);
+        });
+        break;
+      }
+      case "REASONING_MESSAGE_END": {
+        setEntries((prev) => prev.map((item) => item.kind === "reasoning" && item.id === event.messageId
+          ? { ...item, streaming: false } : item));
+        break;
+      }
+      case "TOOL_CALL_START": {
+        setEntries((prev) => prev.some((item) => item.id === event.toolCallId)
+          ? prev.map((item) => item.kind === "tool" && item.id === event.toolCallId ? { ...item, args: "" } : item) :
+          [...prev, { kind: "tool", id: event.toolCallId, name: event.toolCallName, args: "", result: "" }]);
+        break;
+      }
+      case "TOOL_CALL_ARGS": {
+        setEntries((prev) => prev.map((item) => item.kind === "tool" && item.id === event.toolCallId
+          ? { ...item, args: item.args + event.delta } : item));
+        break;
+      }
+      case "TOOL_CALL_RESULT": {
+        setEntries((prev) => prev.map((item) => item.kind === "tool" && item.id === event.toolCallId
+          ? { ...item, result: asText(event.content) } : item));
+        break;
+      }
+      case "ACTIVITY_SNAPSHOT": {
+        if (event.activityType === "plan") {
+          const plan = readPlan(event.content);
+          if (plan) setEntries((prev) => prev.some((item) => item.id === event.messageId)
+            ? prev.map((item) => item.id === event.messageId ? { kind: "plan", id: event.messageId, plan } : item)
+            : [...prev, { kind: "plan", id: event.messageId, plan }]);
           return;
         }
+        if (event.activityType === "mcp-confirm") {
+          const record = event.content;
+          if (record && typeof record === "object" && "id" in record && "message" in record &&
+            typeof record.id === "string" && typeof record.message === "string") {
+            setMcpConfirm({ id: record.id, message: record.message });
+          }
+          return;
+        }
+        if (event.activityType !== "card") return;
+        const card = asCard(event.content);
+        if (card) setEntries((prev) => [...prev, { kind: "card", id: event.messageId, ...card }]);
+        break;
       }
-      setConfirm(null);
-    },
-    onRunErrorEvent({ event }) {
-      const error = readError(event.metadata?.error);
-      setError(error ? formatError(error) : "运行失败，请重新加载会话。");
-    },
-    onRunFailed({ error: runError }) {
-      if (runError.name !== "AbortError") setError(errorMessage(runError));
-    },
-    };
-    // Every callback belongs to one request. A late callback from a previous
-    // generation must not mutate the current conversation or answer.
-    return Object.fromEntries(Object.entries(subscriber).map(([name, callback]) => [name,
-      (...args: unknown[]) => {
-        if (activeGeneration.current === generationId) return callback(...args);
-        return undefined;
-      },
-    ])) as AgentSubscriber;
+      case "RUN_FINISHED": {
+        if (event.outcome?.type === "interrupt") {
+          const item = event.outcome.interrupts[0];
+          if (item?.toolCallId) {
+            const ids = item.metadata?.toolCallIds;
+            setConfirm({ interruptId: item.id, toolCallId: item.toolCallId,
+              toolCallIds: Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : undefined,
+              message: item.message ?? "需要确认这次调用" });
+            return;
+          }
+        }
+        setConfirm(null);
+        break;
+      }
+      case "RUN_ERROR": {
+        const error = readError(event.metadata?.error);
+        setError(error ? formatError(error) : "运行失败，请重新加载会话。");
+        break;
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    if (!remoteRunning || busy || !runId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stale = () => signal.aborted || currentAgent.current !== agent;
+    async function follow(generationId: string) {
+      let interrupted = false;
+      try {
+        for await (const event of runEvents({
+          url: agentUrl, threadId: agent.threadId, runId: generationId, after: snapshotSeq, signal,
+        })) {
+          if (stale()) return;
+          applyEvent(event, generationId);
+        }
+      } catch {
+        if (stale()) return;
+        interrupted = true;
+      }
+      // A final snapshot also restores the SDK message list for the next turn.
+      if (stale()) return;
+      try {
+        const detail = await historyRequest<ConversationDetail>(`/${encodeURIComponent(agent.threadId)}`);
+        if (stale()) return;
+        if (interrupted && detail.runId === generationId && detail.status === "running") {
+          setError("事件流重连失败，请重新加载会话。");
+          return;
+        }
+        applyDetail(detail);
+        await onHistoryUpdated();
+      } catch {
+        if (!stale()) setError("会话同步失败，请重新加载会话。");
+      }
+    }
+    void follow(runId);
+    return () => controller.abort();
+  }, [agent, applyDetail, applyEvent, busy, onHistoryUpdated, remoteRunning, runId, snapshotSeq]);
 
   const execute = useCallback(async (
     parameters?: Parameters<HttpAgent["runAgent"]>[0],
@@ -173,7 +218,13 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
     activeGeneration.current = generationId;
     let requestError = "";
     try {
-      await agent.runAgent({ ...parameters, runId: generationId }, listen(generationId));
+      await agent.runAgent({ ...parameters, runId: generationId }, {
+        onEvent({ event }) {
+          if (activeGeneration.current === generationId && currentAgent.current === agent) {
+            applyEvent(event as AGUIEvent, generationId);
+          }
+        },
+      });
     } catch (cause) {
       if (!(cause instanceof Error) || cause.name !== "AbortError") {
         requestError = errorMessage(cause);
@@ -186,7 +237,7 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
       try {
         const detail = await historyRequest<ConversationDetail>(`/${encodeURIComponent(agent.threadId)}`);
         if (currentAgent.current === agent) applyDetail(detail);
-        if (requestError) setError(requestError);
+        if (requestError && detail.runId !== generationId) setError(requestError);
         await onHistoryUpdated();
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : "会话列表刷新失败");
@@ -196,7 +247,7 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
         setBusy(false);
       }
     }
-  }, [agent, applyDetail, inputRef, listen, onHistoryUpdated]);
+  }, [agent, applyDetail, applyEvent, inputRef, onHistoryUpdated]);
 
   const send = useCallback(async (text: string, activeId: string | null, loading: boolean) => {
     const content = text.trim();
@@ -241,9 +292,8 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
       const detail = await historyRequest<ConversationDetail>(
         `/${encodeURIComponent(agent.threadId)}/cancel`, "POST", { runId },
       );
-      // The live stream owns local updates. For restored runs, poll until the
-      // worker reaches a safe boundary and saves its terminal state.
-      if (currentAgent.current === agent && !busy) applyDetail(detail);
+      // Let the subscription deliver pending deltas and the terminal state.
+      if (currentAgent.current === agent && !busy && detail.status !== "running") applyDetail(detail);
     } catch (cause) {
       if (currentAgent.current !== agent) return;
       setCancelling(false);
