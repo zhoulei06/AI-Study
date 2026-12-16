@@ -53,7 +53,8 @@ SYSTEM_PROMPT = """你是 Nexus Agent，一个面向通用目标的智能助手�
 记笔记直接调用 add_note，不要先询问要不要保存；系统会请用户确认。
 删除笔记直接调用 delete_note。确认由 MCP server 在这次调用里向 client 发起，不要自己先问。
 工具返回结果后，用简体中文给出最终回答。
-工具结果中 ok=false 表示失败，请根据 error.code 和 message 解释，不能当作操作成功。
+工具返回 JSON。ok=true 时读取 data，ok=false 时根据 error.code 和 message 解释，不能当作操作成功。
+status 为 rejected、cancelled 或 unknown 时停止操作，不能重试或更换工具绕过。
 OPERATION_OUTCOME_UNKNOWN 表示写操作可能已经执行，必须先核对结果，不要直接重复提交。
 回答用 Markdown：分点用列表，代码放进代码块，需要强调时用加粗。
 """
@@ -236,7 +237,6 @@ class Agent:
             thread_id=self.thread_id,
             tracker=self.tracker,
             on_event=None,
-            approvals=None,
             announced=set(),
         )
 
@@ -248,6 +248,7 @@ class Agent:
         tracker: LimitTracker | None = None,
         on_event: EventHandler | None = None,
         approvals: dict[str, bool] | None = None,
+        interrupt_id: str | None = None,
         thread_id: str,
         cancel_event: threading.Event | None = None,
         resume_cancelled: bool = False,
@@ -267,13 +268,18 @@ class Agent:
         config = self._config(thread_id)
         decisions = dict(approvals or {})
         snapshot = self.graph.get_state(config)
+        if (decisions or interrupt_id is not None) and (
+            not snapshot.interrupts or resume_cancelled or abandon_cancelled
+        ):
+            raise ApplicationError(make_error(ErrorCode.RUN_CONFLICT, source="approval"))
         stored = list(snapshot.values.get("messages") or []) if snapshot.values else []
         if abandon_cancelled:
             # Starting a new question supersedes pending tasks. Close unanswered
             # tool calls in context without executing them or approving them.
             settled: list[BaseMessage] = [
-                ToolMessage(content="用户已开始新问题，上次未完成的工具调用已取消。",
-                            tool_call_id=call.id, name=call.name)
+                ToolMessage(content=make_error(ErrorCode.RUN_CANCELLED, source="tool",
+                                               operation=call.name).tool_result(),
+                            tool_call_id=call.id, name=call.name, status="error")
                 for call in _unanswered(stored)
             ]
             if partial is not None and not any(m.id == partial.message_id for m in stored):
@@ -296,7 +302,7 @@ class Agent:
                     usage=active.snapshot(),
                     approval=approval,
                 )
-            graph_input: Any = Command(resume={"decisions": _decisions(snapshot, decisions)})
+            graph_input: Any = Command(resume={"decisions": _decisions(snapshot, decisions, interrupt_id)})
             announced = set(decisions)
         elif resume_cancelled and snapshot.next:
             # None resumes the pending graph tasks; completed tool tasks remain
@@ -313,22 +319,17 @@ class Agent:
                 graph_input = {"messages": fresh} if fresh else None
                 announced = set()
             else:
-                settled, pending = self._settle(messages, decisions, active, on_event)
-                if pending is not None:
-                    return AgentResult(
-                        text="",
-                        stop_reason="interrupt",
-                        usage=active.snapshot(),
-                        approval=pending,
-                    )
-                graph_input = {"messages": settled}
-                announced = set(decisions)
+                # Display history alone cannot establish whether a side effect ran.
+                if _unanswered(messages):
+                    raise ApplicationError(make_error(ErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                                      source="tool", outcome_unknown=True))
+                graph_input = {"messages": messages}
+                announced = set()
         return self._run(
             graph_input,
             thread_id=thread_id,
             tracker=active,
             on_event=on_event,
-            approvals=decisions,
             announced=announced,
             cancel_event=cancel_event,
         )
@@ -388,7 +389,7 @@ class Agent:
             self._emit(on_event, "text_end", id=partial.message_id)
             self._emit(on_event, "step_end", name="继续回答")
         return self._run(None, thread_id=thread_id, tracker=tracker, on_event=on_event,
-                         approvals=None, announced=set(), cancel_event=cancel_event,
+                         announced=set(), cancel_event=cancel_event,
                          text_already_streamed=True)
 
     def _run(
@@ -398,7 +399,6 @@ class Agent:
         thread_id: str,
         tracker: LimitTracker,
         on_event: EventHandler | None,
-        approvals: dict[str, bool] | None,
         announced: set[str],
         cancel_event: threading.Event | None = None,
         text_already_streamed: bool = False,
@@ -409,7 +409,6 @@ class Agent:
         context.streamed_text = text_already_streamed
         config = self._config(thread_id)
         config["callbacks"] = [CancellationCallback(cancel_event, tracker)]
-        decisions = dict(approvals or {})
         try:
             while True:
                 approval = self._consume(graph_input, config, on_event, announced)
@@ -421,8 +420,8 @@ class Agent:
                     self._remember(config, on_event)
                     return AgentResult(text=text, stop_reason="completed", usage=tracker.snapshot())
 
-                known = [decisions[item.tool_call_id] for item in approval.actions if item.tool_call_id in decisions]
-                if on_event is not None and not known:
+                # A resume decision is consumed once, never reused on another interrupt.
+                if on_event is not None:
                     self._announce(on_event, approval)
                     return AgentResult(
                         text="",
@@ -430,11 +429,7 @@ class Agent:
                         usage=tracker.snapshot(),
                         approval=approval,
                     )
-                if on_event is None and not known:
-                    flags = [_cli_approved(item.name, item.arguments) for item in approval.actions]
-                else:
-                    approved = known[0] if known else False
-                    flags = [approved for _item in approval.actions]
+                flags = [_cli_approved(item.name, item.arguments) for item in approval.actions]
                 for item in approval.actions:
                     announced.add(item.tool_call_id)
                 graph_input = Command(
@@ -525,8 +520,8 @@ class Agent:
                     data = chunk.get("data") or {}
                     if "__interrupt__" in data:
                         close_model()
-                        snapshot = self.graph.get_state(config)
-                        return _approval_from_state(snapshot)
+                        # Drain the stream before reading the committed interrupt.
+                        continue
                     for update in data.values():
                         messages = update.get("messages") if isinstance(update, dict) else None
                         if not messages:
@@ -604,40 +599,6 @@ class Agent:
         snapshot = self.graph.get_state(config)
         return _approval_from_state(snapshot) if snapshot.interrupts else None
 
-    def _settle(
-        self,
-        messages: list[BaseMessage],
-        approvals: dict[str, bool],
-        tracker: LimitTracker,
-        on_event: EventHandler | None,
-    ) -> tuple[list[BaseMessage], PendingApproval | None]:
-        """checkpoint 还没有这轮对话时，先补上上次没执行完的工具。"""
-        output = list(messages)
-        for call in _unanswered(output):
-            if call.name in _CONFIRM_TOOLS and call.id not in approvals:
-                approval = PendingApproval(
-                    interrupt_id=str(uuid.uuid4()),
-                    tool_call_id=call.id,
-                    name=call.name,
-                    arguments=call.arguments,
-                    message=approval_message(call.name, call.arguments),
-                    actions=[PendingAction(call.id, call.name, call.arguments)],
-                )
-                self._announce(on_event, approval)
-                return output, approval
-            approved = approvals.get(call.id, call.name not in _CONFIRM_TOOLS)
-            if not approved:
-                result = rejected_message(call.name)
-            else:
-                stop = tracker.start_tool()
-                if stop:
-                    raise LimitStop(stop, f"循环在执行工具前停下：{stop}")
-                result = self.tools.execute(call.name, call.arguments)
-            self._log(f"  ok {call.name}({call.arguments}) => {result}")
-            self._emit(on_event, "tool_result", id=call.id, name=call.name, result=result)
-            output.append(ToolMessage(content=result, tool_call_id=call.id, name=call.name))
-        return output, None
-
     def _remember(self, config: dict[str, Any], on_event: EventHandler | None) -> None:
         messages = list(self.graph.get_state(config).values.get("messages") or [])
         user_text, assistant_text = _exchange(messages)
@@ -702,11 +663,13 @@ def _bounded_setting(name, default, minimum, maximum):
         raise ApplicationError(make_error(ErrorCode.CONFIGURATION_ERROR, source="planner")) from None
 
 
-def _decisions(snapshot: Any, approvals: dict[str, bool]) -> list[dict[str, str]]:
+def _decisions(snapshot: Any, approvals: dict[str, bool], interrupt_id: str | None) -> list[dict[str, str]]:
     approval = _approval_from_state(snapshot)
-    known = [approvals[item.tool_call_id] for item in approval.actions if item.tool_call_id in approvals]
-    approved = known[0] if known else False
-    return [_decision(item.name, approved) for item in approval.actions]
+    ids = [item.tool_call_id for item in approval.actions]
+    if (interrupt_id != approval.interrupt_id or len(approvals) != len(ids)
+            or set(approvals) != set(ids) or not all(isinstance(v, bool) for v in approvals.values())):
+        raise ApplicationError(make_error(ErrorCode.RUN_CONFLICT, source="approval"))
+    return [_decision(item.name, approvals[item.tool_call_id]) for item in approval.actions]
 
 
 def _decision(name: str, approved: bool) -> dict[str, str]:
@@ -720,31 +683,31 @@ def _approval_from_state(snapshot: Any) -> PendingApproval:
     value = interrupt.value if isinstance(interrupt.value, dict) else {}
     requests = value.get("action_requests") or []
     calls = _confirm_calls(snapshot.values.get("messages") or [])
+    if (len(snapshot.interrupts) != 1 or not interrupt.id or not requests
+            or len(calls) != len(requests) or any(not c.get("id") for c in calls)
+            or len({c["id"] for c in calls}) != len(calls)):
+        raise ApplicationError(make_error(ErrorCode.RUN_CONFLICT, source="approval"))
     actions: list[PendingAction] = []
     for index, request in enumerate(requests):
-        call = calls[index] if index < len(calls) else None
-        args = request.get("args") if isinstance(request, dict) else None
-        if not isinstance(args, dict) and call is not None:
-            args = call["args"]
-        arguments = json.dumps(args or {}, ensure_ascii=False)
+        call = calls[index]
+        if request.get("name") != call["name"] or request.get("args") != call["args"]:
+            raise ApplicationError(make_error(ErrorCode.RUN_CONFLICT, source="approval"))
+        arguments = json.dumps(call["args"], ensure_ascii=False)
         actions.append(
             PendingAction(
-                tool_call_id=str((call or {}).get("id") or ""),
-                name=str(request.get("name") or (call or {}).get("name") or ""),
+                tool_call_id=call["id"],
+                name=call["name"],
                 arguments=arguments,
             )
         )
-    if not actions and calls:
-        arguments = json.dumps(calls[0]["args"], ensure_ascii=False)
-        actions.append(PendingAction(str(calls[0]["id"]), str(calls[0]["name"]), arguments))
     first = actions[0]
-    message = value.get("action_requests", [{}])[0].get("description") if requests else ""
+    message = requests[0].get("description")
     if not isinstance(message, str) or not message.strip():
         message = approval_message(first.name, first.arguments)
     if len(actions) > 1:
         message = "\n\n".join(approval_message(item.name, item.arguments) for item in actions)
     return PendingApproval(
-        interrupt_id=str(getattr(interrupt, "id", "") or uuid.uuid4()),
+        interrupt_id=interrupt.id,
         tool_call_id=first.tool_call_id,
         name=first.name,
         arguments=first.arguments,

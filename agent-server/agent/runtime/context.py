@@ -32,7 +32,9 @@ class RunContext:
     protocol_sink: Callable[[Any], None] | None = None
     streamed_text: bool = False
     model_max_attempts: int | None = None
-    uncertain_writes: set[str] = field(default_factory=set)
+    user_message_id: str | None = None
+    # None reserves an in-flight or successful write. Failed writes retain their result.
+    writes: dict[str, str | None] = field(default_factory=dict)
     tool_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def check(self) -> None:

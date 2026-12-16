@@ -135,7 +135,10 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
       if (params.outcome === "interrupt") {
         const item = params.interrupts[0];
         if (item?.toolCallId) {
-          setConfirm({ interruptId: item.id, toolCallId: item.toolCallId, message: item.message ?? "需要确认这次调用" });
+          const ids = item.metadata?.toolCallIds;
+          setConfirm({ interruptId: item.id, toolCallId: item.toolCallId,
+            toolCallIds: Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : undefined,
+            message: item.message ?? "需要确认这次调用" });
           return;
         }
       }
@@ -214,11 +217,11 @@ export function useAgentChat({ onHistoryUpdated, inputRef }: UseAgentChatOptions
     setBusy(true);
     setError("");
     await execute({
-      resume: [{
+      resume: (current.toolCallIds ?? [current.toolCallId]).map(toolCallId => ({
         interruptId: current.interruptId,
-        status: approved ? "resolved" : "cancelled",
-        payload: { approved, toolCallId: current.toolCallId },
-      }],
+        status: approved ? "resolved" as const : "cancelled" as const,
+        payload: { approved, toolCallId },
+      })),
     });
   }, [busy, confirm, execute, remoteRunning]);
 

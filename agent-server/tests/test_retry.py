@@ -218,7 +218,7 @@ class RetryTests(unittest.TestCase):
         tracker = LimitTracker(AgentLimits(max_tool_calls=3), "test")
         tracker.start_tool()
         with bind_run(RunContext(tracker, "read")):
-            self.assertEqual(registry.execute("read", "{}"), "value")
+            self.assertEqual(json.loads(registry.execute("read", "{}"))["data"], "value")
         self.assertEqual(tracker.tool_calls, 3)
         self.assertEqual(tracker.retries, 2)
 
@@ -251,7 +251,7 @@ class RetryTests(unittest.TestCase):
 
         connection._run = run
         registry = ToolRegistry(connection.agent_tools())
-        self.assertEqual(registry.execute("read", "{}"), "value")
+        self.assertEqual(json.loads(registry.execute("read", "{}"))["data"], "value")
         self.assertEqual(len(calls), 3)
 
     def test_sdk_clients_really_disable_retries_and_use_attempt_timeout(self):

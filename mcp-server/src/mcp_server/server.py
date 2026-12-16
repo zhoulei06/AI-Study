@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -21,6 +23,8 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import (
     AcceptedElicitation,
+    CancelledElicitation,
+    Context,
     Elicit,
     ElicitationResult,
     MCPServer,
@@ -71,6 +75,33 @@ _SEED = (
     Note("n3", "Prompt", "Prompt 是可复用的提示词模板，例如 summarize_notes、quiz_from_notes。"),
 )
 _libraries: dict[str, dict[str, Note]] = {}
+_write_lock = threading.Lock()
+# Receipts live as long as the in-memory note library. Scope by authenticated
+# subject and verify the operation and arguments before replaying its result.
+_receipts: dict[tuple[str, str], tuple[tuple[str, ...], str]] = {}
+
+
+def _write_once(token, ctx, operation, apply):
+    try:
+        meta = ctx.request_context.meta if ctx is not None else None
+    except ValueError:
+        # Local SDK invocations can have a Context without a wire request.
+        meta = None
+    key = (meta or {}).get("nexus.study/idempotencyKey")
+    if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 128):
+        raise ToolError("无效的幂等键")
+    with _write_lock:
+        if key is None:
+            return apply()
+        identity = (token.subject, key)
+        receipt = _receipts.get(identity)
+        if receipt is not None:
+            if receipt[0] != operation:
+                raise ToolError("幂等键与原操作不匹配")
+            return receipt[1]
+        result = apply()
+        _receipts[identity] = (operation, result)
+        return result
 
 
 def _current_user() -> AccessToken:
@@ -107,16 +138,20 @@ def _next_id(library: dict[str, Note]) -> str:
 
 
 @mcp.tool(structured_output=False, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
-def add_note(title: str, body: str) -> str:
+def add_note(title: str, body: str, ctx: Context | None = None) -> str:
     """新增一条学习笔记，返回笔记 id 和读取地址。需要 notes:write。"""
     token = _current_user()
     _require_write(token)
     title = _require_text(title, "title")
     body = _require_text(body, "body")
-    library = _library(token)
-    note_id = _next_id(library)
-    library[note_id] = Note(note_id, title, body)
-    return f"已记下 {note_id}：{title}（用户 {token.subject}）\n读取地址：notes://{note_id}"
+
+    def save():
+        library = _library(token)
+        note_id = _next_id(library)
+        library[note_id] = Note(note_id, title, body)
+        return f"已记下 {note_id}：{title}（用户 {token.subject}）\n读取地址：notes://{note_id}"
+
+    return _write_once(token, ctx, ("add_note", title, body), save)
 
 
 class DeleteDecision(BaseModel):
@@ -141,19 +176,26 @@ def _confirm_delete(note_id: str) -> Elicit[DeleteDecision]:
 def delete_note(
     note_id: str,
     decision: Annotated[ElicitationResult[DeleteDecision], Resolve(_confirm_delete)],
+    ctx: Context | None = None,
 ) -> str:
     """删除一条笔记。server 先向 client 要确认，用户接受后才删除。需要 notes:write。"""
     token = _current_user()
     _require_write(token)
     note_id = _require_text(note_id, "note_id")
-    library = _library(token)
-    note = library.get(note_id)
-    if note is None:
-        raise ToolError(f"没有笔记 {note_id}")
     if not isinstance(decision, AcceptedElicitation):
-        return f"用户未确认，笔记 {note.id}「{note.title}」仍保留。"
-    del library[note_id]
-    return f"已删除 {note.id}：{note.title}（用户 {token.subject}）"
+        cancelled = isinstance(decision, CancelledElicitation)
+        return json.dumps({
+            "ok": False, "status": "cancelled" if cancelled else "rejected",
+            "error": {"code": "RUN_CANCELLED" if cancelled else "USER_REJECTED"},
+        })
+
+    def remove():
+        note = _library(token).pop(note_id, None)
+        if note is None:
+            raise ToolError(f"没有笔记 {note_id}")
+        return f"已删除 {note.id}：{note.title}（用户 {token.subject}）"
+
+    return _write_once(token, ctx, ("delete_note", note_id), remove)
 
 
 @mcp.tool(structured_output=False, annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))

@@ -21,6 +21,15 @@ test("structured tool errors display their message instead of raw JSON", () => {
   assert.equal(formatToolResult('{"value":42}'), '{"value":42}');
 });
 
+test("tool cards unwrap success data and keep the original error reference", () => {
+  const result = { ok: true, status: "success", data: "saved", error: null, retryable: false };
+  assert.equal(formatToolResult(JSON.stringify(result)), "saved");
+  const data = { city: "北京", temp_c: 18 };
+  assert.equal(formatToolResult(JSON.stringify({ ...result, data })), JSON.stringify(data, null, 2));
+  const unknown = { ...details, code: "OPERATION_OUTCOME_UNKNOWN", outcomeUnknown: true, retryable: false };
+  assert.equal(formatToolResult(JSON.stringify({ ok: false, status: "unknown", error: unknown })), formatError(unknown));
+});
+
 test("raw transport exceptions are not displayed to users", () => {
   assert.equal(errorMessage(new Error("sk-private-value")), "请求失败，请重新加载会话。");
   assert.equal(errorMessage(new Error(JSON.stringify({ error: details }))), formatError(details));

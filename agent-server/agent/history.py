@@ -114,11 +114,27 @@ def apply_event(doc: dict[str, Any], event: dict[str, Any]) -> None:
                 return
             doc["status"] = "waiting"
             doc["confirm"] = dict(interruptId=item["id"], toolCallId=item.get("toolCallId"), message=item.get("message", "需要确认这次调用"))
+            ids = (item.get("metadata") or {}).get("toolCallIds")
+            if ids:
+                doc["confirm"]["toolCallIds"] = ids
         finish_answer(doc, "completed")
     elif kind == "RUN_ERROR":
         finish_answer(doc, "failed")
         doc.update(status="failed", mcpConfirm=None, cancelRequested=False, error=event["message"])
         doc["errorInfo"] = (event.get("metadata") or {}).get("error")
+
+
+def validate_approval(doc, interrupt_id, approvals):
+    if doc["status"] != "waiting":
+        if approvals or interrupt_id is not None:
+            raise ValueError("当前没有待审批操作")
+        return
+    pending = doc.get("confirm") or {}
+    ids = pending.get("toolCallIds") or [pending.get("toolCallId")]
+    if (not interrupt_id or interrupt_id != pending.get("interruptId")
+            or not approvals or len(approvals) != len(ids) or set(approvals) != set(ids)
+            or not all(isinstance(value, bool) for value in approvals.values())):
+        raise ValueError("审批已过期或与待审批操作不匹配")
 
 
 class ConversationHistory:
@@ -185,7 +201,8 @@ class ConversationHistory:
         return True
 
     def begin_run(self, owner: str, thread_id: str, run_id: str, *, resume_of: str | None,
-                  users: list[dict[str, Any]]) -> dict[str, Any]:
+                  users: list[dict[str, Any]], interrupt_id: str | None = None,
+                  approvals: dict[str, bool] | None = None) -> dict[str, Any]:
         """Claim the conversation before opening SSE; never replay a run ID."""
         with self.pool.connection() as conn, conn.transaction():
             row = conn.execute(
@@ -197,6 +214,7 @@ class ConversationHistory:
             doc = row["document"]
             if run_id in doc.get("runIds", []) or doc["status"] == "running":
                 raise ValueError("该请求已执行或会话仍在执行，请刷新会话状态")
+            validate_approval(doc, interrupt_id, approvals)
             paused = doc["status"] in {"cancelled", "interrupted"}
             if paused and resume_of is None and not any(
                 not any(m["id"] == u["id"] for m in doc["messages"]) for u in users
@@ -210,7 +228,7 @@ class ConversationHistory:
             doc["eventSeq"] = 0
             doc["runId"] = run_id
             doc.setdefault("runIds", []).append(run_id)
-            for user in users if resume_of is None else []:
+            for user in users if resume_of is None and not approvals else []:
                 if not any(x["id"] == user["id"] for x in doc["messages"]):
                     doc["messages"].append(user)
                     doc["entries"].append(dict(kind="user", id=user["id"], text=user["content"]))

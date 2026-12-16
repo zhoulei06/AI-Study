@@ -13,16 +13,18 @@ from ag_ui.core import (
 
 
 def _approvals(run_input: RunAgentInput) -> dict[str, bool]:
-    """resume 里的每一条对应一次工具确认。取消或未接受都视为拒绝。"""
+    """One explicit boolean per action, all for the same checkpoint interrupt."""
     found: dict[str, bool] = {}
     for entry in run_input.resume or []:
         payload = entry.payload if isinstance(entry.payload, dict) else {}
-        tool_call_id = str(payload.get("toolCallId") or "")
-        if not tool_call_id:
-            continue
-        found[tool_call_id] = entry.status != "cancelled" and bool(
-            payload.get("approved")
-        )
+        tool_call_id = payload.get("toolCallId")
+        approved = payload.get("approved")
+        if (not entry.interrupt_id.strip() or entry.interrupt_id != run_input.resume[0].interrupt_id
+                or not isinstance(tool_call_id, str) or not tool_call_id.strip()
+                or tool_call_id in found or not isinstance(approved, bool)
+                or (entry.status == "cancelled" and approved)):
+            raise ValueError("审批决定格式错误或重复")
+        found[tool_call_id] = approved
     return found
 
 

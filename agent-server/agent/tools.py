@@ -10,14 +10,15 @@ import ast
 import hashlib
 import json
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable
 
 from langchain_core.tools import StructuredTool
 from .runtime.context import current_run, LimitStop
+from .cancellation import RunCancelled
+from .tool_result import ToolResult
 from .errors import ErrorCode, make_error, normalize_error
-from dataclasses import replace
 from .runtime.retry import (
     RetryPolicy,
     call_with_retry,
@@ -31,7 +32,7 @@ class Tool:
     name: str
     description: str
     parameters: dict[str, Any]
-    handler: Callable[..., str]
+    handler: Callable[..., Any]
     read_only: bool = False
     retry_managed: bool = False
 
@@ -111,10 +112,7 @@ def get_weather(city: str) -> str:
     key = city.strip().lower()
     data = _WEATHER.get(key) or _WEATHER.get(city.strip())
     if data is None:
-        return json.dumps(
-            {"error": f"没有 {city} 的演示数据，可试：北京 / 上海 / 深圳 / New York"},
-            ensure_ascii=False,
-        )
+        return make_error(ErrorCode.NOT_FOUND, source="tool", operation="get_weather").tool_result()
     return json.dumps(data, ensure_ascii=False)
 
 
@@ -146,23 +144,13 @@ class ToolRegistry:
         except json.JSONDecodeError:
             return make_error(ErrorCode.INVALID_ARGUMENT, source="tool", operation=name).tool_result()
 
-        try:
-            return _invoke_tool(tool, args)
-        except LimitStop:
-            raise
-        except Exception as exc:
-            return normalize_error(exc, source="tool", operation=name, partial=False).tool_result()
+        return _invoke_tool(tool, args)
 
 
 def _langchain_tool(tool: Tool) -> StructuredTool:
     def run(**kwargs: Any) -> str:
         cleaned = {key: value for key, value in kwargs.items() if value is not None}
-        try:
-            return _invoke_tool(tool, cleaned)
-        except LimitStop:
-            raise
-        except Exception as exc:
-            return normalize_error(exc, source="tool", operation=tool.name, partial=False).tool_result()
+        return _invoke_tool(tool, cleaned)
 
     parameters = dict(tool.parameters)
     parameters.setdefault("type", "object")
@@ -171,44 +159,59 @@ def _langchain_tool(tool: Tool) -> StructuredTool:
         description=tool.description or tool.name,
         args_schema=parameters,
         func=run,
-        metadata={"read_only": tool.read_only},
+        metadata={"read_only": tool.read_only, "tool_result": True},
     )
+
+
+def write_key(name: str, arguments: dict[str, Any]) -> str:
+    payload = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _dispatch(tool: Tool, arguments: dict[str, Any]) -> ToolResult:
+    try:
+        if tool.retry_managed:
+            raw = tool.handler(**arguments)
+        else:
+            raw = call_with_retry(
+                lambda: tool.handler(**arguments),
+                policy=RetryPolicy.configured("tool_read", safe=tool.read_only),
+                label=f"tool:{tool.name}",
+                before_attempt=reserve_tool_retry,
+            )
+        return ToolResult.parse(raw, name=tool.name, source="mcp" if tool.retry_managed else "tool")
+    except (RunCancelled, LimitStop):
+        if tool.read_only:
+            raise
+        # A dispatched write may have reached the remote side. Let the graph
+        # checkpoint this result before cancellation is checked again.
+        return ToolResult.failure(make_error(ErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                             source="tool", operation=tool.name))
+    except Exception as exc:
+        error = normalize_error(exc, source="tool", operation=tool.name, partial=False)
+        if not tool.read_only and is_transient(exc):
+            error = replace(error, outcome_unknown=True, cause_code=error.code)
+        return ToolResult.failure(error)
 
 
 def _invoke_tool(tool: Tool, arguments: dict[str, Any]) -> str:
     context = current_run()
-    key = hashlib.sha256(
-        (
-            tool.name
-            + json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
-        ).encode()
-    ).hexdigest()
-    if not tool.read_only and context is not None:
+    if tool.read_only or context is None:
+        return _dispatch(tool, arguments).encode()
+    context.check()
+    key = write_key(tool.name, arguments)
+    with context.tool_lock:
+        if key in context.writes:
+            return context.writes[key] or make_error(
+                ErrorCode.DUPLICATE_WRITE, source="tool", operation=tool.name
+            ).tool_result()
+        context.writes[key] = None
+    result = _dispatch(tool, arguments)
+    wire = result.encode()
+    if result.error:
         with context.tool_lock:
-            if key in context.uncertain_writes:
-                return make_error(ErrorCode.OPERATION_OUTCOME_UNKNOWN, source="tool", operation=tool.name, outcome_unknown=True).tool_result()
-    try:
-        if tool.retry_managed:
-            return str(tool.handler(**arguments))
-        policy = RetryPolicy.configured(
-            "tool_read", safe=tool.read_only and not tool.retry_managed
-        )
-        return str(
-            call_with_retry(
-                lambda: tool.handler(**arguments),
-                policy=policy,
-                label=f"tool:{tool.name}",
-                before_attempt=reserve_tool_retry,
-            )
-        )
-    except Exception as exc:
-        if not tool.read_only and is_transient(exc) and context is not None:
-            with context.tool_lock:
-                context.uncertain_writes.add(key)
-            error = normalize_error(exc, source="tool", operation=tool.name, partial=False)
-            return replace(error, code=ErrorCode.OPERATION_OUTCOME_UNKNOWN, retryable=False,
-                           outcome_unknown=True, cause_code=error.code).tool_result()
-        raise
+            context.writes[key] = wire
+    return wire
 
 
 def default_tools() -> ToolRegistry:

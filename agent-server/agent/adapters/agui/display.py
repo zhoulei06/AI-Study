@@ -110,6 +110,8 @@ def _weather_card(name: str, result: str) -> dict[str, Any] | None:
         data = json.loads(result)
     except json.JSONDecodeError:
         return None
+    if isinstance(data, dict) and data.get("ok") is True:
+        data = data.get("data")
     if not isinstance(data, dict) or data.get("error") or "temp_c" not in data:
         return None
     title = str(data.get("display") or data.get("city") or "天气")

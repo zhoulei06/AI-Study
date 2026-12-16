@@ -57,6 +57,9 @@ export function errorMessage(cause: unknown, fallback = "请求失败，请重�
 export function formatToolResult(raw: string) {
   try {
     const result = JSON.parse(raw);
+    if (result?.ok === true && result.status === "success" && "data" in result) {
+      return typeof result.data === "string" ? result.data : JSON.stringify(result.data, null, 2);
+    }
     const error = result?.ok === false ? readError(result.error) : null;
     return error ? formatError(error) : raw;
   } catch { return raw; }

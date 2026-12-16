@@ -23,7 +23,7 @@ from langchain.agents.middleware import (
     ModelResponse,
 )
 from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_deepseek import ChatDeepSeek
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -43,6 +43,8 @@ from .runtime.retry import (
     reserve_model_attempt,
 )
 from .memory.short_term import SessionState
+from .tool_result import ToolResult
+from .tools import write_key
 
 Log = Callable[[str], None]
 
@@ -79,6 +81,43 @@ class ReasoningDeepSeek(ChatDeepSeek):
             if reasoning:
                 raw["reasoning_content"] = reasoning
         return payload
+
+
+def _check_tool_calls(messages, calls, read_only):
+    """Check the current user turn, including results restored from a checkpoint."""
+    if not calls:
+        return
+    ids = [call.get("id") for call in calls]
+    if any(not i or not i.strip() for i in ids) or len(set(ids)) != len(ids):
+        raise ApplicationError(make_error(ErrorCode.INVALID_ARGUMENT, source="tool"))
+    writes = {write_key(c["name"], c["args"]) for c in calls if c["name"] not in read_only}
+    completed = set()
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, ToolMessage):
+            result = ToolResult.from_message(message)
+            if result.error and (message.name not in read_only or result.status != "failed"):
+                raise ApplicationError(result.error)
+            completed.add(message.tool_call_id)
+        elif isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                if call["id"] in completed and write_key(call["name"], call["args"]) in writes:
+                    raise ApplicationError(make_error(ErrorCode.DUPLICATE_WRITE, source="tool",
+                                                      operation=call["name"]))
+
+
+class ApprovalMiddleware(HumanInTheLoopMiddleware):
+    # Preserve the node name in existing checkpoints.
+    name = "HumanInTheLoopMiddleware"
+
+    def after_model(self, state, runtime):
+        update = super().after_model(state, runtime)
+        # LangChain normally wraps rejected calls in English prose.
+        for message in (update or {}).get("messages", []):
+            if isinstance(message, ToolMessage) and message.status == "error":
+                message.content = rejected_message(message.name)
+        return update
 
 
 class BudgetMiddleware(AgentMiddleware):
@@ -137,11 +176,16 @@ class BudgetMiddleware(AgentMiddleware):
             return True
         return is_transient(exc)
 
-    def _after(self, response: Any) -> Any:
+    def _after(self, response: Any, request: ModelRequest) -> Any:
         context = current_run()
         if context is not None:
             _record_usage(response, context.tracker)
             context.check()
+        for message in response.result if isinstance(response, ModelResponse) else [response]:
+            if isinstance(message, AIMessage) and message.tool_calls:
+                read_only = {t.name for t in request.tools
+                             if (getattr(t, "metadata", None) or {}).get("read_only") is True}
+                _check_tool_calls(request.state["messages"], message.tool_calls, read_only)
         return response
 
     def wrap_model_call(self, request: ModelRequest, handler: Callable) -> Any:
@@ -153,7 +197,7 @@ class BudgetMiddleware(AgentMiddleware):
             before_attempt=reserve_model_attempt,
             retry_if=lambda exc: self._retry_decision(holder, exc),
         )
-        return self._after(response)
+        return self._after(response, request)
 
     async def awrap_model_call(self, request: ModelRequest, handler: Callable) -> Any:
         holder = [request]
@@ -164,25 +208,65 @@ class BudgetMiddleware(AgentMiddleware):
             before_attempt=reserve_model_attempt,
             retry_if=lambda exc: self._retry_decision(holder, exc),
         )
-        return self._after(response)
+        return self._after(response, request)
 
-    def _before_tool(self) -> None:
+    def _before_tool(self, request) -> None:
         context = current_run()
         if context is not None:
             context.check()
+            # The persisted human message survives a new run ID on approval/resume.
+            context.user_message_id = next(
+                (m.id for m in reversed(request.state["messages"]) if isinstance(m, HumanMessage)), None
+            )
             reason = context.tracker.start_tool()
             if reason:
                 raise LimitStop(reason, f"执行工具前达到限制：{reason}")
 
+    def _duplicate_in_batch(self, request):
+        if (getattr(request.tool, "metadata", None) or {}).get("read_only") is True:
+            return None
+        current = request.tool_call
+        for message in reversed(request.state["messages"]):
+            if not isinstance(message, AIMessage):
+                continue
+            for call in message.tool_calls:
+                if call["id"] == current["id"]:
+                    return None
+                if call["name"] == current["name"] and call["args"] == current["args"]:
+                    error = make_error(ErrorCode.DUPLICATE_WRITE, source="tool", operation=current["name"])
+                    return ToolMessage(content=error.tool_result(), name=current["name"],
+                                       tool_call_id=current["id"], status="error")
+            break
+        return None
+
+    @staticmethod
+    def _tool_message(request, message):
+        if not isinstance(message, ToolMessage):
+            return message
+        # Registry handlers already encoded the full error metadata, including
+        # retry counters. Adapt native LangChain tools and framework errors here.
+        if (getattr(request.tool, "metadata", None) or {}).get("tool_result") and message.status != "error":
+            return message
+        result = ToolResult.from_message(message)
+        return message.model_copy(update={
+            "content": result.encode(), "status": "error" if result.error else "success",
+        })
+
     def wrap_tool_call(self, request: Any, handler: Callable) -> Any:
-        self._before_tool()
+        duplicate = self._duplicate_in_batch(request)
+        if duplicate is not None:
+            return duplicate
+        self._before_tool(request)
         # A completed tool must be checkpointed even if cancellation arrives
         # during the call. The next boundary checks cancellation.
-        return handler(request)
+        return self._tool_message(request, handler(request))
 
     async def awrap_tool_call(self, request: Any, handler: Callable) -> Any:
-        self._before_tool()
-        return await handler(request)
+        duplicate = self._duplicate_in_batch(request)
+        if duplicate is not None:
+            return duplicate
+        self._before_tool(request)
+        return self._tool_message(request, await handler(request))
 
 
 def build_model(*, thinking: bool, timeout: float) -> ReasoningDeepSeek:
@@ -227,7 +311,7 @@ def compile_agent(
     memory_middleware: list[AgentMiddleware],
     planning: AgentMiddleware | None = None,
 ) -> CompiledStateGraph:
-    confirm = HumanInTheLoopMiddleware(
+    confirm = ApprovalMiddleware(
         interrupt_on={
             "add_note": {
                 "allowed_decisions": ["approve", "reject"],
@@ -263,7 +347,7 @@ def approval_message(name: str, arguments: str) -> str:
 
 
 def rejected_message(name: str) -> str:
-    return f"用户拒绝了 {name}，没有执行。"
+    return make_error(ErrorCode.USER_REJECTED, source="approval", operation=name).tool_result()
 
 
 def _describe_add_note(tool_call: dict[str, Any], _state: Any, _runtime: Any) -> str:

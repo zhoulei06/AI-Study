@@ -328,7 +328,7 @@ class PlanningTests(unittest.TestCase):
         self.assertIsNotNone(first.approval)
         self.assertEqual(calls, [])
         task_id = agent.graph.get_state(agent._config("p")).values["task"]["id"]
-        second, events = run(agent, approvals={"approval-call": True})
+        second, events = run(agent, approvals={"approval-call": True}, interrupt_id=first.approval.interrupt_id)
         self.assertEqual(second.text, "任务完成")
         self.assertEqual(calls, ["目标"])
         self.assertEqual(

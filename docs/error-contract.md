@@ -72,7 +72,17 @@ Pydantic 参数验证失败不返回包含输入值的原始验证列表。前�
 
 ### 工具结果
 
-工具失败返回 JSON 字符串：`{"ok": false, "error": 公共错误结构}`。模型系统提示明确 `ok=false` 不能当作成功，前端工具卡片将其格式化为安全提示、错误码和参考号。
+Agent 将本地工具、MCP 和人工拒绝的结果统一为 JSON 字符串，成功时例如 `{"ok":true,"status":"success","data":"42.0","error":null,"retryable":false}`。失败时 `data` 为空，`error` 沿用公共错误结构。前端工具卡片显示成功数据或安全提示、错误码和参考号，兼容原有历史记录。
+
+| status | 含义 | 执行规则 |
+| --- | --- | --- |
+| success | 操作成功 | 从 data 取值 |
+| failed | 执行失败，包括 DUPLICATE_WRITE | 计划步骤停止，重复写入未执行 |
+| rejected | 用户明确拒绝，USER_REJECTED | 本次请求不能再调用工具绕过拒绝 |
+| cancelled | 确认已取消，RUN_CANCELLED | 不自动重试 |
+| unknown | 写结果未知，OPERATION_OUTCOME_UNKNOWN | outcomeUnknown 为 true，retryable 为 false，先核对远端结果 |
+
+只读工具沿用原有重试策略。模型在直接问答中可以解释写入失败，后续操作需要新的用户请求。计划执行时，程序在工具结果写入检查点后、下一次执行器调用前检查失败状态。
 
 MCP 线协议保持 SDK 标准，Agent 在边界转换业务错误，不更改 OAuth/MCP 标准响应。
 

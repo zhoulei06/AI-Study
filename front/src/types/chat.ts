@@ -7,6 +7,7 @@ export type CardField = { label: string; value: string };
 export type PendingConfirm = {
   interruptId: string;
   toolCallId: string;
+  toolCallIds?: string[];
   message: string;
 };
 

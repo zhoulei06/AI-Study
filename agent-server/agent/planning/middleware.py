@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from ..errors import ApplicationError, ErrorCode, make_error
 from ..memory.short_term import SessionState
 from ..runtime.context import LimitStop, current_run
+from ..tool_result import ToolResult
 from .schemas import StepState, TaskState
 from .service import PlanningService
 
@@ -82,12 +83,18 @@ class PlanningMiddleware(AgentMiddleware):
     async def abefore_agent(self, state, runtime):
         return await asyncio.to_thread(self.before_agent, state, runtime)
 
+    @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
         if not state.get("task"):
             return None
         task = TaskState.model_validate(state["task"])
         step = task.current_step()
         if task.phase == "executing" and step is not None:
+            # Tool messages have already been checkpointed. Stop before the
+            # executor can issue another call, including after cancellation.
+            for message in state["messages"][step.start_message_count:]:
+                if isinstance(message, ToolMessage) and self._tool_failed(message):
+                    return self._fail(task, "工具失败、被拒绝或结果未知，停止自动执行")
             if step.calls >= self.max_step_calls:
                 raise LimitStop("step_model_calls", "当前计划步骤达到模型调用上限")
             step.calls += 1
@@ -95,6 +102,7 @@ class PlanningMiddleware(AgentMiddleware):
             return {"task": task.model_dump()}
         return None
 
+    @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
         return self.before_model(state, runtime)
 
@@ -198,9 +206,6 @@ class PlanningMiddleware(AgentMiddleware):
         step.result = text(message)
         evidence = list(state["messages"])[step.start_message_count :]
         tools = [m for m in evidence if isinstance(m, ToolMessage)]
-        failure = next((m for m in tools if self._tool_failed(m)), None)
-        if failure is not None:
-            return self._fail(task, "工具失败、被拒绝或结果未知，停止自动执行")
         if step.tools and not tools:
             return self._fail(task, "步骤需要工具证据，但执行器未调用工具")
         verification = self.service.verify(
@@ -249,6 +254,13 @@ class PlanningMiddleware(AgentMiddleware):
 
     def after_agent(self, state, runtime):
         if state.get("task", {}).get("phase") == "failed":
+            step = TaskState.model_validate(state["task"]).current_step()
+            if step is not None:
+                for message in state["messages"][step.start_message_count:]:
+                    if isinstance(message, ToolMessage):
+                        error = ToolResult.from_message(message).error
+                        if error:
+                            raise ApplicationError(error)
             raise ApplicationError(
                 make_error(ErrorCode.VERIFICATION_FAILED, source="verifier")
             )
@@ -290,15 +302,7 @@ class PlanningMiddleware(AgentMiddleware):
 
     @staticmethod
     def _tool_failed(message):
-        if getattr(message, "status", "success") == "error":
-            return True
-        if text(message).startswith("用户拒绝了 "):
-            return True
-        try:
-            result = json.loads(text(message))
-            return isinstance(result, dict) and result.get("ok") is False
-        except (ValueError, TypeError):
-            return False
+        return ToolResult.from_message(message).error is not None
 
     def _reject_calls(self, task, message):
         update = self._fail(task, "执行器尝试调用当前阶段未授权的工具")

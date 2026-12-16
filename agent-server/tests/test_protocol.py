@@ -167,6 +167,7 @@ class ProtocolTests(unittest.TestCase):
             messages,
             thread_id="approve",
             approvals={"write": False},
+            interrupt_id=result.approval.interrupt_id,
             on_event=lambda *args: None,
             on_protocol_event=lambda event: None,
         )

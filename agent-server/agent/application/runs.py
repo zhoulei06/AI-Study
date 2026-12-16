@@ -28,7 +28,8 @@ class RunService:
             execution_lock,
         )
 
-    def claim(self, owner, thread_id, run_id, *, resume_of, users, request_id=None) -> RunClaim:
+    def claim(self, owner, thread_id, run_id, *, resume_of, users, request_id=None,
+              interrupt_id=None, approvals=None) -> RunClaim:
         # MCP currently represents one authenticated user and one elicitation
         # channel. Keep admission serialized until delegated MCP sessions exist.
         if not self.execution_lock.acquire(blocking=False):
@@ -36,7 +37,8 @@ class RunService:
         try:
             with self.registry.lock:
                 persisted = self.history.begin_run(
-                    owner, thread_id, run_id, resume_of=resume_of, users=users
+                    owner, thread_id, run_id, resume_of=resume_of, users=users,
+                    interrupt_id=interrupt_id, approvals=approvals,
                 )
                 active = ActiveRun(run_id)
                 self.registry.active[(owner, thread_id)] = active
@@ -52,6 +54,7 @@ class RunService:
         messages,
         *,
         approvals,
+        interrupt_id,
         observe,
         protocol_sink,
         on_elicit,
@@ -64,6 +67,7 @@ class RunService:
             tracker=LimitTracker(agent.limits, agent.model),
             on_event=observe,
             approvals=approvals,
+            interrupt_id=interrupt_id,
             thread_id=claim.thread_id,
             cancel_event=claim.active.cancel,
             resume_cancelled=continuing,

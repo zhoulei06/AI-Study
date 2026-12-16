@@ -26,7 +26,7 @@ from mcp import types as mcp_types
 from mcp.client.streamable_http import streamable_http_client
 
 from .mcp_auth import LoginCallback, MemoryTokenStore, build_http_client, oauth_settings
-from .tools import Tool
+from .tools import Tool, write_key
 from .errors import ErrorCode, make_error
 from .runtime.context import current_run
 from .runtime.retry import (
@@ -197,19 +197,26 @@ MCP tool 已作为函数提供，直接调用。
         )
 
     def _tool_handler(self, name: str, *, read_only=False):
-        def handler(**arguments: Any) -> str:
+        def handler(**arguments: Any) -> Any:
+            context = current_run()
+            options = {}
+            if not read_only and context and context.user_message_id:
+                # Request metadata is outside the model's argument schema.
+                options["meta"] = {"nexus.study/idempotencyKey": write_key(name, {
+                    "thread": context.thread_id, "message": context.user_message_id,
+                    "arguments": arguments,
+                })}
             result = self._call(
-                lambda: self._require_client().call_tool(name, arguments or None),
+                lambda: self._require_client().call_tool(name, arguments or None, **options),
                 read_only=read_only,
                 label=f"mcp:{name}",
             )
-            parts = [_block_text(block) for block in result.content]
-            if not parts and result.structured_content is not None:
-                parts.append(str(result.structured_content))
-            text = "\n".join(parts).strip() or "(工具没有返回内容)"
             if result.is_error:
                 return make_error(ErrorCode.TOOL_REJECTED, source="mcp", operation=name).tool_result()
-            return text
+            if getattr(result, "structured_content", None) is not None:
+                return result.structured_content
+            parts = [_block_text(block) for block in result.content]
+            return "\n".join(parts).strip() or "(工具没有返回内容)"
 
         return handler
 

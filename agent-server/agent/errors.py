@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import ssl
 import uuid
@@ -27,6 +26,8 @@ class ErrorCode(str, Enum):
     TOOL_EXECUTION_FAILED = "TOOL_EXECUTION_FAILED"
     TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
     TOOL_REJECTED = "TOOL_REJECTED"
+    USER_REJECTED = "USER_REJECTED"
+    DUPLICATE_WRITE = "DUPLICATE_WRITE"
     OPERATION_OUTCOME_UNKNOWN = "OPERATION_OUTCOME_UNKNOWN"
     LIMIT_EXCEEDED = "LIMIT_EXCEEDED"
     RUN_CANCELLED = "RUN_CANCELLED"
@@ -54,6 +55,8 @@ MESSAGES = {
     ErrorCode.TOOL_EXECUTION_FAILED: "工具执行失败，请检查输入或联系维护人员。",
     ErrorCode.TOOL_NOT_FOUND: "请求的工具不存在。",
     ErrorCode.TOOL_REJECTED: "工具服务未能完成操作，请检查参数和权限。",
+    ErrorCode.USER_REJECTED: "用户拒绝了操作，工具未执行。",
+    ErrorCode.DUPLICATE_WRITE: "同一问题中已请求相同写操作，未重复执行。请核对首次执行结果。",
     ErrorCode.OPERATION_OUTCOME_UNKNOWN: "写操作结果未知，远端可能已经执行。请先核对结果，不要重复提交。",
     ErrorCode.LIMIT_EXCEEDED: "运行已达到时间、次数或用量限制，已停止执行。",
     ErrorCode.RUN_CANCELLED: "运行已取消。",
@@ -113,7 +116,9 @@ class ErrorInfo:
         return result
 
     def tool_result(self):
-        return json.dumps({"ok": False, "error": self.public()}, ensure_ascii=False)
+        from .tool_result import ToolResult
+
+        return ToolResult.failure(self).encode()
 
 
 class ApplicationError(RuntimeError):

@@ -219,6 +219,8 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
         raise HTTPException(status_code=404, detail="会话不存在")
     try:
         _to_agent_messages(run_input)
+        approvals = _approvals(run_input)
+        interrupt_id = run_input.resume[0].interrupt_id if approvals else None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -234,7 +236,8 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
     service = RunService(history, registry, lock)
     try:
         claim = await asyncio.to_thread(service.claim, owner, run_input.thread_id, run_input.run_id,
-            resume_of=resume_of, request_id=request.state.request_id, users=[
+            resume_of=resume_of, request_id=request.state.request_id,
+            approvals=approvals, interrupt_id=interrupt_id, users=[
                 {"id": message.id, "role": "user", "content": _text(message.content)}
                 for message in run_input.messages if isinstance(message, UserMessage)
             ])
@@ -268,7 +271,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
             })
             messages = _to_agent_messages(persisted_input)
             result = service.execute(
-                claim, agent, messages, approvals=_approvals(run_input),
+                claim, agent, messages, approvals=approvals, interrupt_id=interrupt_id,
                 observe=observe, protocol_sink=protocol_event if adapter == "langgraph" else None, on_elicit=on_elicit,
                 continuing=resume_of is not None,
             )
@@ -291,6 +294,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                                     reason="tool_approval",
                                     message=approval.message,
                                     tool_call_id=approval.tool_call_id,
+                                    metadata={"toolCallIds": [a.tool_call_id for a in approval.actions]},
                                 )
                             ],
                         ),

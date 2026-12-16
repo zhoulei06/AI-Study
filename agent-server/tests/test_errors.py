@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
@@ -130,6 +130,47 @@ class ErrorApiTests(unittest.TestCase):
             self.assertEqual(response.headers["x-request-id"], error["requestId"])
             self.assertEqual(response.json()["detail"], error["message"])
             self.assertNotIn(SECRET, response.text)
+
+    def test_approval_validated_before_claim_and_consumed_once(self):
+        writes = []
+        tool = Tool("add_note", "save", {"type": "object", "properties": {
+            "title": {"type": "string"}, "body": {"type": "string"},
+        }}, lambda title, body: writes.append(title) or "saved")
+        calls = [dict(name="add_note", args=dict(title=i, body="note"), id=i) for i in ("a", "b")]
+        agent = make_agent([AIMessage(content="", tool_calls=calls), AIMessage(content="done")],
+                           ToolRegistry([tool]).langchain_tools())
+        agent.mcp = None
+        app.state.agent = agent
+        body = self.run_body()
+        tid = body["threadId"]
+        first = self.client.post("/agent", json=body)
+        self.assertIn("tool_approval", first.text)
+        pending = self.history.get(self.owner, tid)
+        confirm = pending["confirm"]
+        self.assertEqual(confirm["toolCallIds"], ["a", "b"])
+        iid = confirm["interruptId"]
+        body.update(runId="second", messages=pending["messages"])
+
+        def answer(cid, approved=True, identity=iid):
+            return dict(interruptId=identity, status="resolved",
+                        payload=dict(toolCallId=cid, approved=approved))
+
+        for entries, expected in [
+            ([], 409), ([answer("a", "false")], 400), ([answer("a"), answer("a")], 400),
+            ([answer("a")], 409), ([answer("a"), answer("extra")], 409),
+            ([answer("a", identity="old"), answer("b", identity="old")], 409),
+        ]:
+            response = self.client.post("/agent", json={**body, "resume": entries})
+            self.assertEqual(response.status_code, expected, response.text)
+            self.assertEqual(self.history.get(self.owner, tid), pending)
+            self.assertEqual(writes, [])
+        body["resume"] = [answer("b", False), answer("a")]
+        second = self.client.post("/agent", json=body)
+        self.assertIn("RUN_FINISHED", second.text)
+        self.assertEqual(writes, ["a"])
+        body["runId"] = "third"
+        self.assertEqual(self.client.post("/agent", json=body).status_code, 409)
+        self.assertEqual(writes, ["a"])
 
     def install_failure_model(self, *, partial=False):
         class FailingModel(FakeToolModel):
