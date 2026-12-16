@@ -116,6 +116,62 @@ class HistoryIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("DELETE", response.headers["access-control-allow-methods"])
 
+    def test_trace_api_is_scoped_redacted_and_deleted_with_history(self):
+        from evals.harness import EvalAgent, ScriptModel, fixtures
+        from evals.cases import DIRECT, call
+        from langchain_core.messages import AIMessage
+
+        secret = "private-value-not-for-trace"
+        model = ScriptModel(messages=iter([AIMessage(content=DIRECT),
+            call(("lookup", {"key": secret})), AIMessage(content=secret)]))
+        agent = EvalAgent(model, fixtures([]), secret)
+        agent.mcp = None
+        app.state.agent = agent
+        tid = self.client.post("/agent/conversations").json()["id"]
+        path = f"/agent/conversations/{tid}"
+        body = dict(threadId=tid, runId="private", state={}, tools=[], context=[], forwardedProps={},
+                    messages=[dict(id="u", role="user", content=secret)])
+        response = self.client.post("/agent", json=body, headers={"Origin": "http://127.0.0.1:5173"})
+        self.assertIn("RUN_FINISHED", response.text)
+        self.assertIn("X-Trace-ID", response.headers["access-control-expose-headers"])
+        url = path + "/runs/private/trace"
+        detail = self.client.get(url)
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn(secret, detail.text)
+        doc = detail.json()
+        self.assertEqual(doc["traceId"], response.headers["x-trace-id"])
+        self.assertEqual(doc["requestId"], response.headers["x-request-id"])
+        self.assertEqual(doc["usage"]["modelCalls"], 3)
+        self.assertEqual(doc["status"], "completed")
+        self.assertEqual(doc["sse"]["events"], len(self.history.events(self.owner, tid, "private", 0)))
+        self.assertGreater(doc["sse"]["writeMs"], 0)
+        spans = doc.pop("spans")
+        self.assertEqual(self.client.get(path + "/traces?limit=1").json(), [doc])
+        self.assertEqual(self.client.get(path + "/traces?limit=0").status_code, 422)
+        self.assertEqual([s["attributes"]["cacheHit"] for s in spans if s["kind"] == "memory"], [False, True])
+        self.assertEqual([s["attributes"]["name"] for s in spans if s["kind"] == "tool"], ["lookup"])
+        for child, parent in [("tool_attempt", "tool"), ("model", "planner")]:
+            node = next(s for s in spans if s["kind"] == child)
+            self.assertEqual(spans[node["parentId"] - 1]["kind"], parent)
+        with patch.dict(os.environ, {"AGENT_HISTORY_OWNER": "other"}):
+            self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertEqual(self.client.get(path + "/traces").json(), [])
+        PostgresSaver(self.history.pool).setup()
+        self.assertEqual(self.client.delete(path).status_code, 200)
+        self.assertIsNone(self.history.get_trace(self.owner, tid, "private"))
+
+    def test_trace_storage_failure_does_not_change_run_or_lock(self):
+        app.state.agent = SimpleNamespace(mcp=None, limits=AgentLimits(), model="test",
+            run_messages=lambda *a, **kw: SimpleNamespace(approval=None))
+        tid = self.client.post("/agent/conversations").json()["id"]
+        with patch.object(self.history, "save_trace", side_effect=RuntimeError("private")):
+            response = self.client.post("/agent", json=dict(threadId=tid, runId="r",
+                state={}, tools=[], context=[], forwardedProps={},
+                messages=[dict(id="u", role="user", content="hello")]))
+        self.assertIn("RUN_FINISHED", response.text)
+        self.assertFalse(app.state.lock.locked())
+        self.assertEqual(self.history.get(self.owner, tid)["status"], "completed")
+
     def test_batch_timer_flushes_during_model_pause_and_replay_matches_live(self):
         tid = self.client.post("/agent/conversations").json()["id"]
         app.state.agent.mcp = None
@@ -325,6 +381,9 @@ class HistoryIntegrationTests(unittest.TestCase):
         resumed = self.client.post("/agent", json=body)
         self.assertEqual(resumed.status_code, 200)
         self.assertEqual(calls, [False, True])
+        traces = self.history.list_traces(self.owner, tid, 2)
+        self.assertEqual([(t["status"], t["continued"]) for t in traces],
+                         [("completed", True), ("cancelled", False)])
         detail = self.client.get(f"/agent/conversations/{tid}").json()
         self.assertEqual(detail["status"], "completed")
         self.assertEqual(sum(e["kind"] == "user" for e in detail["entries"]), 1)

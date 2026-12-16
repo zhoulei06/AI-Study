@@ -59,6 +59,7 @@ class RunService:
         protocol_sink,
         on_elicit,
         continuing,
+        trace=None,
     ):
         if agent.mcp is not None:
             agent.mcp.set_elicit_ui(on_elicit, cancel_event=claim.active.cancel)
@@ -79,6 +80,7 @@ class RunService:
             run_id=claim.run_id,
             owner=claim.owner,
             request_id=claim.request_id,
+            trace=trace,
         )
 
     def release(self, claim: RunClaim, agent) -> None:

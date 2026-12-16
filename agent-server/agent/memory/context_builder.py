@@ -12,6 +12,7 @@ from .long_term import MemoryRepository
 from .short_term import SessionState
 from .types import MemoryRecord
 from ..runtime.context import current_run
+from ..runtime.trace import span
 
 Log = Callable[[str], None]
 
@@ -46,12 +47,14 @@ class ContextBuilder:
         # Each builder belongs to one user-bound repository. Serialize concurrent
         # misses without holding any tool or cancellation locks.
         key = (self, query)
-        with run.memory_lock:
+        with span("memory") as metrics, run.memory_lock:
             run.check()
+            metrics["cacheHit"] = key in run.memory_cache
             if key not in run.memory_cache:
                 results = tuple(self.repository.search(query, limit=8))
                 run.check()
                 run.memory_cache[key] = results
+            metrics["candidates"] = len(run.memory_cache[key])
             return run.memory_cache[key]
 
     def build(self, query: str, *, max_tokens: int | None = None) -> str:

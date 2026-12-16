@@ -222,6 +222,31 @@ uv run python -m unittest discover -s tests -v
 - 慢客户端使用有界队列，超限断开订阅，执行继续保存；原始图 state 和内部摘要不对浏览器公开。
 - 应用表使用 `agent/persistence/migrations/*.sql` 版本化增量迁移。启动时自动执行幂等迁移；部署时也可提前执行 `uv run python -m agent.persistence.migrate`。
 
+### 查看 Agent 执行链路
+
+启动服务时自动应用 `004_run_traces.sql`。在聊天页打开“执行链路”，选择当前会话最近 20 轮中的一轮，查看各节点在同一时间轴上的位置。父节点耗时包含子节点，并行工具可能重叠。定位慢请求时以整轮耗时为准，避免重复相加。
+
+- `POST /agent` 返回 `X-Trace-ID`。每轮结束、等待审批、取消或失败后，服务尝试向 PostgreSQL 的 `agent_run_traces` 写入一条记录。审批回复和继续请求有各自的 Run ID。
+- `GET /agent/conversations/{thread_id}/traces?limit=20` 按保存时间从新到旧返回摘要，limit 范围为 1 至 100。
+- `GET /agent/conversations/{thread_id}/runs/{run_id}/trace` 返回详情。按当前会话 owner 过滤，未生成或不可见时返回 404。删除会话会级联删除链路。
+- 记录规划与重规划、验证结论、记忆候选数和缓存命中、模型与工具调用尝试、错误码、审批数量及 SSE 批次统计。计时单位为毫秒，首个分片耗时只在收到流式回调时提供。Token 取自模型上报，费用为估算。
+- 每轮最多保留 512 个节点，超出计入 `droppedSpans`。不存储提示词、模型输出、记忆内容、工具参数、工具结果或原始异常。链路保存失败不重试业务请求。进程崩溃或数据库不可用时，该轮链路可能缺失。会话历史和 SSE 重放仍使用原事件表。
+
+### 运行基础 Evals
+
+在 `agent-server` 目录运行以下命令。第一条生成全部离线用例的 JSON 报告，第二条只跑选定用例。
+
+```powershell
+uv run python -m evals.run --output eval-report.json
+uv run python -m evals.run --case dependency --case reject
+```
+
+默认的 20 个场景使用预设模型响应驱动生产执行图，覆盖路由、工具参数、步骤依赖、重规划、审批、异常与重复写入、记忆注入和缓存。每例使用独立的内存检查点、模拟记忆和工具，不连接 PostgreSQL、MCP 或模型服务。离线通过率反映这些执行路径的回归结果，无法衡量真实模型的任务成功率。后端单元测试包含整套离线评测。
+
+需要测模型时，显式运行 `uv run python -m evals.run --live --output eval-report-live.json`。此模式会使用配置的模型 API，发送合成任务并产生调用费用。仅运行标记为 `live=True` 的 9 个场景，仍使用隔离的本地工具和记忆。也可以追加 `--case lookup` 只测一项。评分使用期望行为及精确文本或关键词匹配，未评估开放式回答的语义质量。
+
+报告包含模式、模型、总通过率、分类结果、各适用检查项通过率、平均和 P95 耗时、用例失败项及错误码。离线 Token 显示为 null。预期失败的场景须命中对应错误码并满足执行约束才算通过。存在未通过的场景时程序以 1 退出。新增用例可编辑 [cases.py](evals/cases.py)，隔离工具定义见 [harness.py](evals/harness.py)。
+
 ### 验证
 
 先启动本目录的 PostgreSQL，再执行：

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { ChatTranscript } from "./components/ChatTranscript";
 import { ConversationHistory } from "./components/ConversationHistory";
+import { TracePanel } from "./components/TracePanel";
 import { useAgentChat } from "./hooks/useAgentChat";
 import { useConversations } from "./hooks/useConversations";
 import "./App.css";
@@ -30,7 +31,9 @@ export function App() {
       <div className="page">
         <header className="top">
           <div><p className="eyebrow">规划 · 执行 · 验证</p><h1>Nexus Agent</h1></div>
-          <p className="endpoint">面向目标的通用智能助手</p>
+          <div><p className="endpoint">面向目标的通用智能助手</p>
+            {history.activeId && <TracePanel key={history.activeId} threadId={history.activeId} />}
+          </div>
         </header>
 
         <ChatTranscript

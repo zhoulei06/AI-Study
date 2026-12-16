@@ -145,6 +145,7 @@ class ErrorApiTests(unittest.TestCase):
         tid = body["threadId"]
         first = self.client.post("/agent", json=body)
         self.assertIn("tool_approval", first.text)
+        self.assertEqual(self.history.get_trace(self.owner, tid, body["runId"])["status"], "waiting")
         pending = self.history.get(self.owner, tid)
         confirm = pending["confirm"]
         self.assertEqual(confirm["toolCallIds"], ["a", "b"])
@@ -167,6 +168,8 @@ class ErrorApiTests(unittest.TestCase):
         body["resume"] = [answer("b", False), answer("a")]
         second = self.client.post("/agent", json=body)
         self.assertIn("RUN_FINISHED", second.text)
+        self.assertEqual(self.history.get_trace(self.owner, tid, "second")["approval"],
+                         {"approved": 1, "rejected": 1})
         self.assertEqual(writes, ["a"])
         body["runId"] = "third"
         self.assertEqual(self.client.post("/agent", json=body).status_code, 409)
@@ -221,6 +224,12 @@ class ErrorApiTests(unittest.TestCase):
         detail = self.client.get(f"/agent/conversations/{body['threadId']}").json()
         self.assertEqual(detail["status"], "failed")
         self.assertEqual(detail["errorInfo"], error)
+        trace = self.history.get_trace(self.owner, body["threadId"], body["runId"])
+        self.assertNotIn(SECRET, json.dumps(trace))
+        self.assertEqual((trace["status"], trace["errorCode"]), ("failed", "RATE_LIMITED"))
+        self.assertEqual(trace["usage"]["retries"], 1)
+        self.assertEqual([(s["attributes"]["attempt"], s["status"]) for s in trace["spans"]
+                          if s["kind"] == "model"], [(1, "failed"), (2, "failed")])
         replay = self.client.get(
             f"/agent/conversations/{body['threadId']}/runs/{body['runId']}/events"
         )

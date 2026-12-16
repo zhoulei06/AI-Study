@@ -33,6 +33,7 @@ from .errors import ApplicationError, ErrorInfo, ErrorCode, make_error
 from .runtime.context import current_run, isolated_run
 from .runtime.models import configure_model
 from .runtime.retry import RetryPolicy, call_with_retry, current_attempt, mark_model_output, reserve_model_attempt
+from .runtime.trace import RunTrace
 from .cancellation import CancellationCallback, ModelCallCancelled, RunCancelled, check_cancelled
 from .continuation import PartialAnswer
 from .mcp_client import McpConnection
@@ -258,6 +259,7 @@ class Agent:
         run_id: str | None = None,
         owner: str = "local",
         request_id: str | None = None,
+        trace: RunTrace | None = None,
     ) -> AgentResult:
         """跑一轮网页请求。历史在 thread_id 对应的 checkpoint 里。"""
         active = tracker or LimitTracker(self.limits, self.model)
@@ -372,6 +374,7 @@ class Agent:
                             suffix += delta
                             self._emit(on_event, "text_delta", id=partial.message_id, delta=delta)
                     check_cancelled(cancel_event)
+                    return aggregate
 
                 call_with_retry(complete, policy=RetryPolicy.configured("model"), label="continue",
                                 before_attempt=reserve_model_attempt)

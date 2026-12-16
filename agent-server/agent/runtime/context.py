@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from ..cancellation import check_cancelled
 from ..limits import LimitTracker
+from .trace import RunTrace
 
 
 class LimitStop(Exception):
@@ -33,6 +34,7 @@ class RunContext:
     streamed_text: bool = False
     model_max_attempts: int | None = None
     user_message_id: str | None = None
+    trace: RunTrace | None = None
     # None reserves an in-flight or successful write. Failed writes retain their result.
     writes: dict[str, str | None] = field(default_factory=dict)
     tool_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -86,9 +88,14 @@ def isolated_run(method):
             cancel=kwargs.get("cancel_event"),
             log=self._log,
             protocol_sink=kwargs.get("on_protocol_event"),
+            trace=kwargs.get("trace"),
         )
         with bind_run(context):
-            return method(self, *args, **kwargs)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                if context.trace:
+                    context.trace.record_usage(tracker)
 
     return wrapped
 

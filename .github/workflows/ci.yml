@@ -31,7 +31,7 @@ jobs:
           python-version: '3.12'
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run ruff check agent tests
+      - run: uv run ruff check agent tests evals
       - run: uv run python -m unittest discover -s tests -v
 
   mcp:

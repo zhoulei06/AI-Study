@@ -10,6 +10,7 @@ import random
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import httpx2
 
 from ..cancellation import check_cancelled, ModelCallCancelled, ModelDeadlineExceeded
 from .context import current_run, LimitStop
+from .trace import elapsed_ms, record_model_usage, span
 
 logger = logging.getLogger(__name__)
 
@@ -79,11 +81,15 @@ class Attempt:
     number: int
     timeout: float
     output_started: bool = False
+    started_at: float = field(default_factory=time.perf_counter, init=False)
+    first_token_ms: float | None = field(default=None, init=False)
     stop_event: threading.Event | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def mark_output(self):
         with self._lock:
+            if not self.output_started:
+                self.first_token_ms = elapsed_ms(self.started_at)
             self.output_started = True
 
 
@@ -258,6 +264,23 @@ def _should_wait(policy, number, state, exc, deadline, retry_if, label):
     return delay
 
 
+@contextmanager
+def _trace_attempt(state, before_attempt, label):
+    context = current_run()
+    if not context or not context.trace or before_attempt not in (reserve_model_attempt, reserve_tool_retry):
+        yield None
+        return
+    model = before_attempt is reserve_model_attempt
+    with span("model" if model else "tool_attempt", attempt=state.number) as metrics:
+        if model:
+            metrics.update(model=context.tracker.model, purpose=label)
+        try:
+            yield metrics if model else None
+        finally:
+            if state.first_token_ms is not None:
+                metrics["firstTokenMs"] = state.first_token_ms
+
+
 def call_with_retry(
     operation, *, policy, label, before_attempt=None, retry_if=None, stop_event=None
 ):
@@ -266,7 +289,11 @@ def call_with_retry(
         state = _prepare(policy, number, deadline, before_attempt, stop_event)
         token = _attempt.set(state)
         try:
-            return operation()
+            with _trace_attempt(state, before_attempt, label) as metrics:
+                result = operation()
+                if metrics is not None:
+                    record_model_usage(metrics, result)
+                return result
         except Exception as exc:
             _check(stop_event)
             delay = _should_wait(policy, number, state, exc, deadline, retry_if, label)
@@ -299,7 +326,11 @@ async def acall_with_retry(
         state = _prepare(policy, number, deadline, before_attempt, stop_event)
         token = _attempt.set(state)
         try:
-            return await asyncio.wait_for(operation(), timeout=state.timeout)
+            with _trace_attempt(state, before_attempt, label) as metrics:
+                result = await asyncio.wait_for(operation(), timeout=state.timeout)
+                if metrics is not None:
+                    record_model_usage(metrics, result)
+                return result
         except Exception as exc:
             _check(stop_event)
             delay = _should_wait(policy, number, state, exc, deadline, retry_if, label)

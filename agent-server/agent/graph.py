@@ -34,6 +34,7 @@ from .limits import LimitTracker
 from .errors import ErrorCode, ApplicationError, make_error
 from .runtime.context import LimitStop, current_run
 from .runtime.models import configure_model
+from .runtime.trace import span
 from .runtime.retry import (
     RetryPolicy,
     call_with_retry,
@@ -252,21 +253,37 @@ class BudgetMiddleware(AgentMiddleware):
             "content": result.encode(), "status": "error" if result.error else "success",
         })
 
+    @staticmethod
+    def _tool_span(request):
+        # Only installed names are safe to log. Unknown names can contain model output.
+        return span("tool", name=getattr(request.tool, "name", "unknown"),
+                    readOnly=bool((getattr(request.tool, "metadata", None) or {}).get("read_only")))
+
+    @staticmethod
+    def _outcome(message, metrics):
+        context = current_run()
+        if context and context.trace and isinstance(message, ToolMessage):
+            result = ToolResult.from_message(message)
+            if result.error:
+                metrics.update(status=result.status, errorCode=result.error.code.value)
+        return message
+
     def wrap_tool_call(self, request: Any, handler: Callable) -> Any:
-        duplicate = self._duplicate_in_batch(request)
-        if duplicate is not None:
-            return duplicate
-        self._before_tool(request)
-        # A completed tool must be checkpointed even if cancellation arrives
-        # during the call. The next boundary checks cancellation.
-        return self._tool_message(request, handler(request))
+        with self._tool_span(request) as metrics:
+            message = self._duplicate_in_batch(request)
+            if message is None:
+                self._before_tool(request)
+                # Checkpoint completed tools even if cancellation arrives during the call.
+                message = self._tool_message(request, handler(request))
+            return self._outcome(message, metrics)
 
     async def awrap_tool_call(self, request: Any, handler: Callable) -> Any:
-        duplicate = self._duplicate_in_batch(request)
-        if duplicate is not None:
-            return duplicate
-        self._before_tool(request)
-        return self._tool_message(request, await handler(request))
+        with self._tool_span(request) as metrics:
+            message = self._duplicate_in_batch(request)
+            if message is None:
+                self._before_tool(request)
+                message = self._tool_message(request, await handler(request))
+            return self._outcome(message, metrics)
 
 
 def build_model(*, thinking: bool, timeout: float) -> ReasoningDeepSeek:

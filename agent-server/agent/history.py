@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Callable
 
 from psycopg.types.json import Jsonb
@@ -284,6 +285,29 @@ class ConversationHistory:
                 WHERE owner=%s AND thread_id=%s AND document->>'runId'=%s
                 AND document->>'status'='running'""", (owner, thread_id, run_id)).fetchone() is not None
 
+    def save_trace(self, owner, document):
+        with self.pool.connection(timeout=1) as conn, conn.transaction():
+            conn.execute("SET LOCAL statement_timeout = '1s'")
+            conn.execute("""INSERT INTO agent_run_traces(owner,thread_id,run_id,document)
+                SELECT owner,thread_id,%s,%s FROM chat_conversations
+                WHERE owner=%s AND thread_id=%s AND document->>'runId'=%s
+                ON CONFLICT DO NOTHING""", (document["runId"], Jsonb(document), owner,
+                                             document["threadId"], document["runId"]))
+
+    def get_trace(self, owner, thread_id, run_id):
+        with self.pool.connection() as conn:
+            row = conn.execute("""SELECT document FROM agent_run_traces
+                WHERE owner=%s AND thread_id=%s AND run_id=%s""",
+                (owner, thread_id, run_id)).fetchone()
+            return row["document"] if row else None
+
+    def list_traces(self, owner, thread_id, limit):
+        with self.pool.connection() as conn:
+            rows = conn.execute("""SELECT document - 'spans' AS summary FROM agent_run_traces
+                WHERE owner=%s AND thread_id=%s ORDER BY created_at DESC LIMIT %s""",
+                (owner, thread_id, limit)).fetchall()
+            return [row["summary"] for row in rows]
+
 
 class HistoryRecorder:
     """Only publish events with a durable sequence, in commit order."""
@@ -301,6 +325,8 @@ class HistoryRecorder:
         self.batch_size = batch_size
         self.dirty = threading.Event()
         self.failed = False
+        self.events = self.commits = 0
+        self.write_seconds = 0.0
 
     def emit(self, event: Any) -> None:
         with self.lock:
@@ -317,6 +343,7 @@ class HistoryRecorder:
                 return
             batch, self.pending = self.pending, []
             self.dirty.clear()
+            started = time.perf_counter()
             try:
                 rows = [e.model_dump(mode="json", by_alias=True, exclude_none=True) for e in batch]
                 sequences = self.history.record(self.owner, self.thread_id, rows, generation_id=self.run_id)
@@ -326,5 +353,9 @@ class HistoryRecorder:
                 # A lost commit acknowledgement must never replay the batch.
                 self.failed = True
                 raise
+            finally:
+                self.write_seconds += time.perf_counter() - started
+            self.events += len(batch)
+            self.commits += 1
             for event, seq in zip(batch, sequences, strict=True):
                 self.publish(event, seq)

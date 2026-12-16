@@ -29,7 +29,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -43,6 +43,7 @@ from .adapters.agui.display import build_event_handlers
 from .adapters.agui.messages import _approvals, _to_agent_messages, _text
 from .adapters.agui.streaming import EventChannel, SlowSubscriber
 from .runtime.retry import RetryPolicy, call_with_retry
+from .runtime.trace import RunTrace
 from .errors import ApplicationError, ErrorCode, make_error, normalize_error
 from .api.errors import install_error_handlers
 from .adapters.agui.errors import error_event
@@ -148,7 +149,7 @@ app.add_middleware(
     ],
     allow_methods=["POST", "GET", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Trace-ID"],
 )
 
 
@@ -247,6 +248,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
     active, run_context = claim.active, claim.persisted
     channel = EventChannel()
     recorder = HistoryRecorder(history, owner, run_input.thread_id, run_input.run_id, channel.publish)
+    trace = RunTrace()
 
     partial_output = False
 
@@ -275,6 +277,20 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
             sequences = []
         channel.publish(failure, sequences[0] if sequences else 0)
 
+    def save_trace() -> None:
+        try:
+            if recorder.failed:
+                trace.finish("failed", ErrorCode.PERSISTENCE_FAILED.value)
+            history.save_trace(owner, trace.document(
+                claim.thread_id, claim.run_id, claim.request_id,
+                approval=dict(approved=sum(approvals.values()), rejected=len(approvals) - sum(approvals.values())),
+                continued=resume_of is not None,
+                sse=dict(events=recorder.events, batches=recorder.commits,
+                         writeMs=round(recorder.write_seconds * 1000, 3))))
+        except Exception:
+            # Telemetry is best effort and must never change an already committed result.
+            logger.warning("Trace unavailable request_id=%s", claim.request_id)
+
     def work() -> None:
         try:
             emit(RunStartedEvent(thread_id=run_input.thread_id, run_id=run_input.run_id))
@@ -288,15 +304,17 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
             result = service.execute(
                 claim, agent, messages, approvals=approvals, interrupt_id=interrupt_id,
                 observe=observe, protocol_sink=protocol_event if adapter == "langgraph" else None, on_elicit=on_elicit,
-                continuing=resume_of is not None,
+                continuing=resume_of is not None, trace=trace,
             )
             if getattr(result, "error", None) is not None:
+                trace.finish("failed", result.error.code.value)
                 emit(error_event(normalize_error(ApplicationError(result.error),
                     request_id=request.state.request_id, run_id=run_input.run_id,
                     thread_id=run_input.thread_id, partial=partial_output)))
             elif result.approval is not None:
                 check_cancelled(active.cancel)
                 approval = result.approval
+                trace.finish("waiting")
                 emit(
                     RunFinishedEvent(
                         thread_id=run_input.thread_id,
@@ -316,6 +334,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                     )
                 )
             else:
+                trace.finish("completed")
                 emit(
                     RunFinishedEvent(
                         thread_id=run_input.thread_id,
@@ -324,6 +343,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                     )
                 )
         except RunCancelled:
+            trace.finish("cancelled", ErrorCode.RUN_CANCELLED.value)
             if not recorder.failed:
                 emit(RunFinishedEvent(
                     thread_id=run_input.thread_id, run_id=run_input.run_id,
@@ -336,6 +356,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                                     run_id=run_input.run_id, thread_id=run_input.thread_id, partial=partial_output)
             logger.error("Run failed request_id=%s run_id=%s code=%s type=%s", error.request_id,
                          run_input.run_id, error.code.value, type(exc).__name__)
+            trace.finish("failed", error.code.value)
             if not recorder.failed:
                 emit(error_event(error))
         finally:
@@ -347,6 +368,7 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
                         report_persistence_failure()
             finally:
                 try:
+                    save_trace()
                     service.release(claim, agent)
                 finally:
                     channel.publish(None)
@@ -394,7 +416,21 @@ async def agent_endpoint(run_input: RunAgentInput, request: Request) -> Streamin
             channel.close()
 
     return StreamingResponse(event_stream(), media_type=encoder.get_content_type(),
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                      "X-Trace-ID": trace.id})
+
+
+@app.get("/agent/conversations/{thread_id}/traces")
+def list_traces(thread_id: str, request: Request, limit: int = Query(20, ge=1, le=100)):
+    return request.app.state.history.list_traces(_owner(request), thread_id, limit)
+
+
+@app.get("/agent/conversations/{thread_id}/runs/{run_id}/trace")
+def get_trace(thread_id: str, run_id: str, request: Request):
+    document = request.app.state.history.get_trace(_owner(request), thread_id, run_id)
+    if document is None:
+        raise HTTPException(404, "未找到运行记录")
+    return document
 
 
 @app.get("/agent/conversations/{thread_id}/runs/{run_id}/events")
