@@ -1,0 +1,63 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "01 离线调试 Agent 规划",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/agent-server/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}/agent-server",
+      "module": "evals.run",
+      "args": [
+        "--case",
+        "dependency"
+      ],
+      "console": "internalConsole",
+      "internalConsoleOptions": "openOnSessionStart",
+      "justMyCode": true
+    },
+    {
+      "name": "02 离线调试拒绝审批",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/agent-server/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}/agent-server",
+      "module": "evals.run",
+      "args": [
+        "--case",
+        "reject"
+      ],
+      "console": "internalConsole",
+      "internalConsoleOptions": "openOnSessionStart",
+      "justMyCode": true
+    },
+    {
+      "name": "03 网页后端（真实模型，关闭 MCP）",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/agent-server/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}/agent-server",
+      "module": "agent.server",
+      "args": [],
+      "console": "integratedTerminal",
+      "justMyCode": true,
+      "env": {
+        "MCP_ENABLED": "false"
+      }
+    },
+    {
+      "name": "04 网页后端（真实模型，启用 MCP）",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/agent-server/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}/agent-server",
+      "module": "agent.server",
+      "args": [],
+      "console": "integratedTerminal",
+      "justMyCode": true,
+      "env": {
+        "MCP_ENABLED": "true"
+      }
+    }
+  ]
+}
